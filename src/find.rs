@@ -29,11 +29,20 @@ pub struct FindOptions {
     pub match_case: bool,
     /// 매치 범위(부분/단어/셀).
     pub scope: MatchScope,
+    /// 이 컬럼(0부터)에서만 찾는다. None이면 행 전체.
+    ///
+    /// 구분자가 있을 때(표 모드)만 뜻이 있다. `delim == None`으로 부르는 곳
+    /// (텍스트 모드, 이미 쪼갠 셀을 그리는 렌더)에서는 무시한다.
+    ///
+    /// 찾기·모두 찾기·바꾸기·추출이 전부 `FindOptions` 하나를 들고 다니고
+    /// `Highlight`도 이것을 통째로 얼리므로, 여기 두면 어느 경로도 컬럼 한정을
+    /// 빠뜨릴 수 없다.
+    pub col: Option<usize>,
 }
 
 impl Default for FindOptions {
     fn default() -> Self {
-        FindOptions { match_case: false, scope: MatchScope::Partial }
+        FindOptions { match_case: false, scope: MatchScope::Partial, col: None }
     }
 }
 
@@ -368,6 +377,9 @@ pub fn find_in_line_scoped(
     if needle.is_empty() {
         return Vec::new();
     }
+    if let (Some(col), Some(d)) = (opts.col, delim) {
+        return find_in_column(hay, needle, opts, d, col);
+    }
     if opts.scope != MatchScope::WholeCell {
         return find_in_line(hay, needle, opts);
     }
@@ -405,6 +417,195 @@ pub fn find_in_line_scoped(
             }
             out
         }
+    }
+}
+
+/// 한 행의 `col`번째 셀에서만 찾는다(`FindOptions::col`). 반환값은 다른 찾기와
+/// 같이 **원본 행** 기준 (char 시작, char 길이)다. 그 컬럼이 없는 행은 매치 없음.
+///
+/// 셀 하나만 보므로 나머지 필드는 할당도 비교도 하지 않는다.
+fn find_in_column(
+    hay: &str,
+    needle: &str,
+    opts: &FindOptions,
+    delim: u8,
+    col: usize,
+) -> Vec<(usize, usize)> {
+    let Some(slice) = crate::parse::field_slice(hay.as_bytes(), delim, col) else {
+        return Vec::new();
+    };
+    let start = slice.as_ptr() as usize - hay.as_ptr() as usize;
+    // 구분자가 비ASCII 바이트면 경계가 문자 중간일 수 있다 — 패닉 대신 매치 없음.
+    let Some(raw) = hay.get(start..start + slice.len()) else {
+        return Vec::new();
+    };
+    let mut hits = find_in_cell(raw, needle, opts, delim);
+    if !hits.is_empty() {
+        let base = hay[..start].chars().count();
+        for h in &mut hits {
+            h.0 += base;
+        }
+    }
+    hits
+}
+
+/// 셀 원문(`field_slice`가 준 것, 바깥 따옴표 포함)에서 찾은 자리들. 셀 시작 기준
+/// char 인덱스다.
+///
+/// - `WholeCell`: 화면 표시값과 비교하고, 맞으면 **따옴표까지 포함한** 셀 전체를
+///   준다(컬럼을 한정하지 않은 Whole cell과 같은 규칙).
+/// - `Partial`/`WholeWord`: 바깥 따옴표 **안쪽**만 본다. 따옴표는 값이 아니라
+///   CSV 문법이라, `"`를 찾아 바꿀 때 셀을 감싼 따옴표가 깨지면 안 된다. 단어
+///   경계도 셀 안에서만 판정한다.
+fn find_in_cell(raw: &str, needle: &str, opts: &FindOptions, delim: u8) -> Vec<(usize, usize)> {
+    if opts.scope == MatchScope::WholeCell {
+        return if eq_scoped(&cell_display(raw, delim), needle, opts.match_case) {
+            vec![(0, raw.chars().count())]
+        } else {
+            Vec::new()
+        };
+    }
+    let inner = inside_quotes(raw.as_bytes());
+    let skip = usize::from(inner.len() != raw.len());
+    let mut hits = find_in_line(&raw[skip..skip + inner.len()], needle, opts);
+    for h in &mut hits {
+        h.0 += skip;
+    }
+    hits
+}
+
+/// 셀을 감싼 따옴표 한 쌍을 벗긴 안쪽. 감싸여 있지 않으면 그대로.
+fn inside_quotes(raw: &[u8]) -> &[u8] {
+    match raw {
+        [b'"', inner @ .., b'"'] => inner,
+        _ => raw,
+    }
+}
+
+/// 셀 원문 → 화면 표시값. `split_fields`가 그 셀에 주는 값과 같되, 흔한 두 경우
+/// (따옴표 없음 / 단순히 감싸기만 함)는 할당 없이 빌린다.
+fn cell_display(raw: &str, delim: u8) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !raw.starts_with('"') {
+        return Cow::Borrowed(raw);
+    }
+    let inner = inside_quotes(raw.as_bytes());
+    if inner.len() != raw.len() && memchr::memchr(b'"', inner).is_none() {
+        return Cow::Borrowed(&raw[1..raw.len() - 1]);
+    }
+    // `""` 이스케이프, `"a"b`, 닫히지 않은 따옴표: csv_core에 그대로 맡긴다.
+    Cow::Owned(crate::parse::split_fields(raw, delim).into_iter().next().unwrap_or_default())
+}
+
+/// 컬럼 한정 전체 스캔용 판정기. 한 행의 **원본 바이트**(개행 제외)를 받아 그
+/// 컬럼에 매치가 있는지 답한다.
+///
+/// **절대 계약:** 답은 그 행을 디코딩해 `find_in_line_scoped`(컬럼 한정)를 부른
+/// 결과가 비어 있지 않은가와 항상 같다. 바이트만으로 확실할 때만 바로 답하고,
+/// 조금이라도 애매하면 그 셀 하나만 디코딩해 `find_in_cell`에 묻는다.
+///
+/// 행 시작이 BOM 바이트인 행은 호출부가 걸러야 한다(`decode_line`이 BOM을 벗겨
+/// 첫 셀의 따옴표 판정이 달라진다).
+pub(crate) struct ColumnMatcher<'a> {
+    needle: &'a str,
+    opts: &'a FindOptions,
+    delim: u8,
+    col: usize,
+    enc: crate::parse::Encoding,
+    /// 문서 인코딩으로 옮긴 needle. 대소문자 무시면 ASCII 소문자로 접어 둔다.
+    bytes: Vec<u8>,
+    finder: memchr::memmem::Finder<'static>,
+    /// 바이트 비교(대소문자 무시면 ASCII 접기)가 유니코드 비교와 항상 같은 답인가.
+    exact: bool,
+}
+
+impl<'a> ColumnMatcher<'a> {
+    /// 바이트로 판정할 수 없는 조합이면 None — 호출부는 행 단위 디코딩으로 간다.
+    pub(crate) fn new(
+        needle: &'a str,
+        opts: &'a FindOptions,
+        delim: u8,
+        enc: crate::parse::Encoding,
+    ) -> Option<Self> {
+        use crate::parse::Encoding;
+        let col = opts.col?;
+        let bytes = match enc {
+            Encoding::Utf8 => needle.as_bytes().to_vec(),
+            // CP949 둘째 바이트는 ASCII 글자와 겹친다. 구분자가 글자면 셀 경계부터
+            // 바이트로 믿을 수 없다.
+            Encoding::Cp949 if !delim.is_ascii_alphabetic() => {
+                let b = crate::save::encode_bytes(needle, enc);
+                // CP949에 없는 글자는 `?`로 바뀐다 → 다른 것을 찾게 된다.
+                if crate::parse::decode_line(&b, enc) != needle {
+                    return None;
+                }
+                b
+            }
+            _ => return None,
+        };
+        // U+FFFD는 깨진 바이트를 디코딩해도 나오므로 바이트로는 찾을 수 없다.
+        if bytes.is_empty() || !delim.is_ascii() || needle.contains('\u{FFFD}') {
+            return None;
+        }
+        let bytes: Vec<u8> = if opts.match_case {
+            bytes
+        } else {
+            bytes.into_iter().map(ascii_lower).collect()
+        };
+        Some(ColumnMatcher {
+            needle,
+            opts,
+            delim,
+            col,
+            enc,
+            finder: memchr::memmem::Finder::new(&bytes).into_owned(),
+            exact: needle_is_bytefold_exact(needle, opts.match_case),
+            bytes,
+        })
+    }
+
+    pub(crate) fn matches_row(&self, line: &[u8]) -> bool {
+        let Some(raw) = crate::parse::field_slice(line, self.delim, self.col) else {
+            return false;
+        };
+        let inner = inside_quotes(raw);
+        let whole = self.opts.scope == MatchScope::WholeCell;
+        if whole && raw.first() == Some(&b'"') {
+            // 표시값이 안쪽 바이트 그대로인 것은 단순히 감싸기만 한 셀뿐이다.
+            if inner.len() == raw.len() || memchr::memchr(b'"', inner).is_some() {
+                return self.decode_and_match(raw);
+            }
+        }
+        // `exact`가 아닌 needle(`k`, `é` 등)도 양쪽이 ASCII뿐이면 ASCII 접기가 곧
+        // 정답이다 — `k`가 든 영문 검색어가 매번 디코딩으로 빠지지 않게 한다.
+        if !self.exact && !(self.needle.is_ascii() && inner.is_ascii()) {
+            return self.decode_and_match(raw);
+        }
+        let hit = match (whole, self.opts.match_case) {
+            (true, true) => inner == self.bytes,
+            (true, false) => inner.eq_ignore_ascii_case(&self.bytes),
+            (false, true) => self.finder.find(inner).is_some(),
+            (false, false) => find_ci_ascii(inner, &self.bytes).is_some(),
+        };
+        if !hit {
+            return false;
+        }
+        // 단어 경계는 유니코드 판정이고, CP949는 히트가 글자 중간에 걸리거나 둘째
+        // 바이트가 ASCII처럼 접혔을 수 있다. 그때는 히트를 후보로만 본다.
+        let certain = self.opts.scope != MatchScope::WholeWord
+            && (self.enc == crate::parse::Encoding::Utf8 || inner.is_ascii());
+        certain || self.decode_and_match(raw)
+    }
+
+    fn decode_and_match(&self, raw: &[u8]) -> bool {
+        // BOM 처리는 **행** 단위 일이다. 셀 첫머리의 U+FEFF는 글자로 남겨야 행
+        // 전체를 디코딩한 것과 같다.
+        let encoding = match self.enc {
+            crate::parse::Encoding::Cp949 => encoding_rs::EUC_KR,
+            _ => encoding_rs::UTF_8,
+        };
+        let (text, _) = encoding.decode_without_bom_handling(raw);
+        !find_in_cell(&text, self.needle, self.opts, self.delim).is_empty()
     }
 }
 
@@ -853,8 +1054,10 @@ pub fn replace_all(
         return (Vec::new(), 0);
     }
     // Whole cell + 표 모드면 바이트 치환을 시도한다. 그 외는 프리필터만 얹는다.
+    // 컬럼 한정이면 쓰지 않는다 — `replace_cells_bytes`는 **모든** 셀을 바꾼다.
+    // (그때는 `replace_in_line`이 셀 하나만 보므로 할당 병목도 없다.)
     let cell_delim = match (opts.scope, delim) {
-        (MatchScope::WholeCell, Some(d)) => Some(d),
+        (MatchScope::WholeCell, Some(d)) if opts.col.is_none() => Some(d),
         _ => None,
     };
     // 따옴표 함정은 Whole cell(표시값 비교)에만 있다 — 위 주석 참조.
@@ -971,7 +1174,7 @@ mod tests {
     /// `whole_word: true`는 `WholeWord`, `false`는 `Partial`로 이관(의미 불변).
     fn opts(match_case: bool, whole_word: bool) -> FindOptions {
         let scope = if whole_word { MatchScope::WholeWord } else { MatchScope::Partial };
-        FindOptions { match_case, scope }
+        FindOptions { match_case, scope, col: None }
     }
 
     fn lines(strs: &[&str]) -> Vec<String> {
@@ -1391,7 +1594,7 @@ mod tests {
 
     /// WholeCell 옵션을 만드는 헬퍼.
     fn cell_opts(match_case: bool) -> FindOptions {
-        FindOptions { match_case, scope: MatchScope::WholeCell }
+        FindOptions { match_case, scope: MatchScope::WholeCell, col: None }
     }
 
     #[test]
@@ -1464,7 +1667,7 @@ mod tests {
         // Partial/WholeWord은 delim과 무관하게 find_in_line과 완전히 같다.
         let hay = "abc abc x";
         for sc in [MatchScope::Partial, MatchScope::WholeWord] {
-            let o = FindOptions { match_case: true, scope: sc };
+            let o = FindOptions { match_case: true, scope: sc, col: None };
             assert_eq!(
                 find_in_line_scoped(hay, "abc", &o, Some(b',')),
                 find_in_line(hay, "abc", &o),
@@ -1704,7 +1907,7 @@ mod tests {
                 for match_case in [true, false] {
                     for scope in [MatchScope::WholeCell, MatchScope::Partial, MatchScope::WholeWord]
                     {
-                        let o = FindOptions { match_case, scope };
+                        let o = FindOptions { match_case, scope, col: None };
                         assert_same_as_reference(&batch, needle, rep, &o, Some(b','));
                         // 텍스트 모드(delim=None)도 같은 코퍼스로 — Whole cell이
                         // "행 전체 일치"로 해석되는 가지를 덮는다.
@@ -1725,7 +1928,7 @@ mod tests {
         for needle in ["-", "한", "x", "한x", "\t", "\""] {
             for rep in ["한국어", "", "-", "\t"] {
                 for match_case in [true, false] {
-                    let o = FindOptions { match_case, scope: MatchScope::WholeCell };
+                    let o = FindOptions { match_case, scope: MatchScope::WholeCell, col: None };
                     assert_same_as_reference(&corpus, needle, rep, &o, Some(b'\t'));
                 }
             }
@@ -1747,7 +1950,7 @@ mod tests {
             for rep in ["Z", "", "é"] {
                 for match_case in [true, false] {
                     for scope in [MatchScope::WholeCell, MatchScope::Partial] {
-                        let o = FindOptions { match_case, scope };
+                        let o = FindOptions { match_case, scope, col: None };
                         assert_same_as_reference(&corpus, needle, rep, &o, Some(b','));
                     }
                 }
@@ -1930,7 +2133,7 @@ mod tests {
     fn replace_all_kelvin_sign_matches_reference() {
         let v = lines(&["\u{212A}", "\u{212A},x", "k,\u{212A}", "K"]);
         for scope in [MatchScope::WholeCell, MatchScope::Partial, MatchScope::WholeWord] {
-            let o = FindOptions { match_case: false, scope };
+            let o = FindOptions { match_case: false, scope, col: None };
             assert_same_as_reference(&v, "k", "Z", &o, Some(b','));
             assert_same_as_reference(&v, "K", "Z", &o, Some(b','));
             assert_same_as_reference(&v, "k", "Z", &o, None);
@@ -2022,8 +2225,192 @@ mod tests {
                 for match_case in [true, false] {
                     for scope in [MatchScope::WholeCell, MatchScope::Partial, MatchScope::WholeWord]
                     {
-                        let o = FindOptions { match_case, scope };
+                        let o = FindOptions { match_case, scope, col: None };
                         assert_same_as_reference(&corpus, needle, rep, &o, Some(b','));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 컬럼 한정(`FindOptions::col`) ----
+
+    fn col_opts(match_case: bool, scope: MatchScope, col: usize) -> FindOptions {
+        FindOptions { match_case, scope, col: Some(col) }
+    }
+
+    const SCOPES: [MatchScope; 3] =
+        [MatchScope::Partial, MatchScope::WholeWord, MatchScope::WholeCell];
+
+    #[test]
+    fn column_find_looks_only_at_that_cell() {
+        let hay = "서울,ab서울cd,서울";
+        let p = |c| find_in_line_scoped(hay, "서울", &col_opts(true, MatchScope::Partial, c), Some(b','));
+        assert_eq!(p(0), vec![(0, 2)]);
+        assert_eq!(p(1), vec![(5, 2)], "위치는 셀이 아니라 행 기준 char 인덱스다");
+        assert_eq!(p(2), vec![(10, 2)]);
+        assert_eq!(p(3), vec![], "없는 컬럼은 매치 없음");
+        let w = |c| find_in_line_scoped(hay, "서울", &col_opts(true, MatchScope::WholeCell, c), Some(b','));
+        assert_eq!((w(0), w(1), w(2)), (vec![(0, 2)], vec![], vec![(10, 2)]));
+        // 텍스트 모드(delim 없음)에서는 한정을 무시한다.
+        let t = find_in_line_scoped(hay, "서울", &col_opts(true, MatchScope::Partial, 1), None);
+        assert_eq!(t.len(), 3);
+    }
+
+    /// 바깥 따옴표는 값이 아니다 — `"`를 바꿔도 셀을 감싼 따옴표는 남는다.
+    #[test]
+    fn column_partial_replace_keeps_enclosing_quotes() {
+        let o = col_opts(true, MatchScope::Partial, 1);
+        assert_eq!(
+            replace_in_line("x,\"a,x\",x", "x", "Y", &o, Some(b',')),
+            ("x,\"a,Y\",x".to_owned(), 1)
+        );
+        assert_eq!(
+            replace_in_line("x,\"a\",x", "\"", "Y", &o, Some(b',')),
+            ("x,\"a\",x".to_owned(), 0)
+        );
+    }
+
+    /// Whole cell을 컬럼마다 돌려 합치면 한정 없는 Whole cell과 같다. 기존 구현
+    /// (`split_fields` 표시값 비교)이 오라클이다. CR/LF는 코퍼스에서 뺐다 —
+    /// `split_fields`가 거기서 행을 잘라 비교 대상이 아니다.
+    #[test]
+    fn column_whole_cell_union_equals_unrestricted() {
+        for hay in all_strings(&['a', 'A', '"', ',', 'b'], 5) {
+            for needle in ["a", "aa", "\"", "a,b", "a\"b", "ab"] {
+                for match_case in [true, false] {
+                    let mut o = FindOptions { match_case, scope: MatchScope::WholeCell, col: None };
+                    let want = find_in_line_scoped(&hay, needle, &o, Some(b','));
+                    let mut got = Vec::new();
+                    for c in 0..6 {
+                        o.col = Some(c);
+                        got.extend(find_in_line_scoped(&hay, needle, &o, Some(b',')));
+                    }
+                    assert_eq!(got, want, "hay={hay:?} needle={needle:?} mc={match_case}");
+                }
+            }
+        }
+    }
+
+    /// Partial/단어 단위: 따옴표 없는 행에서는 "그 셀 문자열만 따로 찾은 결과"와
+    /// 같아야 한다.
+    #[test]
+    fn column_partial_equals_search_in_split_cell() {
+        for hay in all_strings(&['a', 'A', '_', ',', '가'], 5) {
+            let cells: Vec<&str> = hay.split(',').collect();
+            for needle in ["a", "aa", "가", "a가", "_"] {
+                for scope in [MatchScope::Partial, MatchScope::WholeWord] {
+                    for c in 0..4 {
+                        let o = col_opts(false, scope, c);
+                        let base: usize =
+                            cells.iter().take(c).map(|s| s.chars().count() + 1).sum();
+                        let want: Vec<_> = cells.get(c).map_or(Vec::new(), |cell| {
+                            find_in_line(cell, needle, &o)
+                                .into_iter()
+                                .map(|(p, l)| (p + base, l))
+                                .collect()
+                        });
+                        assert_eq!(
+                            find_in_line_scoped(&hay, needle, &o, Some(b',')),
+                            want,
+                            "hay={hay:?} needle={needle:?} scope={scope:?} col={c}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// **바이트 판정기의 절대 계약.** 깨진 바이트열까지 포함한 전수 코퍼스에서
+    /// `ColumnMatcher` == 디코딩 후 `find_in_line_scoped`.
+    #[test]
+    fn column_matcher_equals_decoded_search() {
+        use crate::parse::decode_line;
+        // 0xB0 0xA1 = CP949 `가`, 0xB0 0x41/0x61 = 둘째 바이트가 `A`/`a`인 글자.
+        // UTF-8로 읽으면 전부 깨진 바이트다.
+        let bytes = [b'a', b'A', b'"', b',', 0xB0, 0xA1];
+        // UTF-8 쪽: 대소문자가 접히는 비ASCII와 U+212A(`k`로 접힌다).
+        let chars = ['k', 'é', 'É', '\u{212A}', '"', ',', '가'];
+        let mut rows: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut layer = rows.clone();
+        for _ in 0..5 {
+            layer = layer
+                .iter()
+                .flat_map(|r| bytes.iter().map(move |&b| [r.as_slice(), &[b]].concat()))
+                .collect();
+            rows.extend(layer.iter().cloned());
+        }
+        rows.extend(all_strings(&chars, 4).into_iter().map(String::into_bytes));
+
+        let needles = ["a", "A", "aa", "\"", "a\"a", "a,a", "가", "k", "K", "é", "\u{212A}", "\u{FFFD}"];
+        let mut fast = 0usize;
+        for enc in [Encoding::Utf8, Encoding::Cp949] {
+            let decoded: Vec<String> = rows.iter().map(|r| decode_line(r, enc)).collect();
+            for needle in needles {
+                for scope in SCOPES {
+                    for match_case in [true, false] {
+                        for c in 0..2 {
+                            let o = col_opts(match_case, scope, c);
+                            let Some(m) = ColumnMatcher::new(needle, &o, b',', enc) else {
+                                continue;
+                            };
+                            fast += 1;
+                            for (row, text) in rows.iter().zip(&decoded) {
+                                assert_eq!(
+                                    m.matches_row(row),
+                                    !find_in_line_scoped(text, needle, &o, Some(b',')).is_empty(),
+                                    "{enc:?} {row:x?} needle={needle:?} {o:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fast > 200, "대부분의 조합이 판정기를 타야 검사에 뜻이 있다: {fast}");
+    }
+
+    /// 판정기를 만들 수 없는 조합은 조용히 틀리지 않고 None으로 물러난다.
+    #[test]
+    fn column_matcher_declines_what_bytes_cannot_decide() {
+        let o = col_opts(true, MatchScope::Partial, 0);
+        let new = |n, d, e| ColumnMatcher::new(n, &o, d, e).is_some();
+        assert!(new("a", b',', Encoding::Utf8) && new("가", b',', Encoding::Cp949));
+        assert!(!new("a", b',', Encoding::Utf16Le));
+        assert!(!new("é", b',', Encoding::Cp949), "CP949에 없는 글자");
+        assert!(!new("a", b'A', Encoding::Cp949), "둘째 바이트와 겹치는 구분자");
+        assert!(!new("\u{FFFD}", b',', Encoding::Utf8), "깨진 바이트의 대체 문자");
+        assert!(!new("a", 0xEA, Encoding::Utf8), "비ASCII 구분자");
+        let none = FindOptions { col: None, ..o.clone() };
+        assert!(ColumnMatcher::new("a", &none, b',', Encoding::Utf8).is_none());
+    }
+
+    /// 모두 바꾸기: 전 행 `replace_in_line`과 같고, 다른 컬럼은 그대로다.
+    #[test]
+    fn column_replace_all_touches_only_that_column() {
+        let corpus = all_strings(&['a', 'A', '"', ',', 'b'], 4);
+        for needle in ["a", "aa", "\"", "ab"] {
+            for scope in SCOPES {
+                for match_case in [true, false] {
+                    for c in 0..3 {
+                        let o = col_opts(match_case, scope, c);
+                        assert_same_as_reference(&corpus, needle, "Z", &o, Some(b','));
+                        if needle == "\"" {
+                            // 닫히지 않은 따옴표(`",`)를 바꾸면 셀 경계 자체가 달라진다.
+                            continue;
+                        }
+                        let (changed, _) = replace_all(&corpus, needle, "Z", &o, Some(b','));
+                        for (i, new) in changed {
+                            let (old, new) = (corpus[i].as_bytes(), new.as_bytes());
+                            for other in (0..5).filter(|&x| x != c) {
+                                assert_eq!(
+                                    crate::parse::field_slice(old, b',', other),
+                                    crate::parse::field_slice(new, b',', other),
+                                    "{:?} needle={needle:?} {o:?}",
+                                    corpus[i]
+                                );
+                            }
+                        }
                     }
                 }
             }

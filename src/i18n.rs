@@ -117,6 +117,9 @@ ui! {
     find_whole_cell      { ko: "셀 전체",           en: "Whole cell" }
     find_match_case      { ko: "대소문자 구분",     en: "Match case" }
     find_escapes         { ko: "이스케이프 문자",   en: "Escape sequences" }
+    find_col_only        { ko: "선택한 컬럼만",     en: "Selected column only" }
+    find_col_only_none   { ko: "(컬럼 머리글을 클릭해 선택하세요)", en: "(click a column header to select)" }
+    find_col_only_tip    { ko: "머리글을 클릭해 선택한 컬럼에서만 찾기·바꾸기·행 추출을 합니다.", en: "Find, replace and extract only in the column selected by clicking its header." }
 
     // ---- 저장 ----
     save_overwrite       { ko: "덮어쓰기:",         en: "Overwrite:" }

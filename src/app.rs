@@ -137,6 +137,9 @@ pub struct Document {
     /// 그 옆에 "해석할지" 플래그가 함께 얼려 있으면 렌더가 이미 푼 것을 또 풀지
     /// 말지 헷갈리게 된다(`effective_query` 주석 참조).
     pub find_escapes: bool,
+    /// "선택한 컬럼만" 체크박스. 실제 한정은 `effective_opts`가 이 값과 지금
+    /// `selected_col`로 계산한다 — `find_opts.col`은 항상 None이고 직접 쓰지 않는다.
+    pub find_col_only: bool,
     /// 마지막으로 찾은 위치(다음 찾기의 기준). None이면 문서 처음부터.
     pub last_match: Option<crate::find::Match>,
     /// 직전 검색 결과 안내 문구(예: "3 replacements", "Not found"). 패널에 표시.
@@ -777,6 +780,7 @@ impl App {
             replace_text: String::new(),
             find_opts: crate::find::FindOptions::default(),
             find_escapes: false,
+            find_col_only: false,
             last_match: None,
             find_status: String::new(),
             find_focus_pending: false,
@@ -2054,6 +2058,10 @@ impl eframe::App for App {
                         doc.sort = None;
                         doc.sort_job = None;
                         doc.selected_col = None;
+                        // 한 컬럼에 한정한 하이라이트는 그 번호가 이제 다른 컬럼이다.
+                        if doc.highlight.as_ref().is_some_and(|h| h.opts.col.is_some()) {
+                            doc.highlight = None;
+                        }
                         // 컬럼 인덱스가 무의미해지므로 다중 정렬 기준도 초기화.
                         doc.sort_specs.clear();
                         doc.show_sort_dialog = false;
@@ -2305,8 +2313,9 @@ impl eframe::App for App {
         // 뒤 적용한다.
         let mut find_action: Option<FindAction> = None;
         if self.doc().is_some_and(|d| d.show_find) {
+            let col_base = self.col_base;
             if let Some(doc) = self.doc_mut() {
-                find_action = render_find_panel(ctx, doc, lang);
+                find_action = render_find_panel(ctx, doc, lang, col_base);
             }
         }
         // 추출만 `App`(탭 목록 + active)을 건드리므로 따로 태운다. 헥스 찾기도
@@ -3527,11 +3536,46 @@ fn effective_replacement(doc: &Document) -> String {
     }
 }
 
+/// 실제 검색에 쓸 옵션. "선택한 컬럼만"이 켜져 있으면 지금 선택된 컬럼을
+/// `FindOptions::col`에 채운다. `effective_query`와 같은 규율로, 옵션을 소비하는
+/// 지점은 전부 이 함수를 지난다 — `doc.find_opts`를 직접 쓰는 경로가 남으면 그
+/// 경로만 조용히 전체 컬럼을 본다(모두 바꾸기라면 데이터가 망가진다).
+///
+/// 텍스트 모드에는 컬럼이 없으므로 한정하지 않는다.
+fn effective_opts(doc: &Document) -> crate::find::FindOptions {
+    crate::find::FindOptions {
+        col: doc.selected_col.filter(|_| col_only_active(doc)),
+        ..doc.find_opts.clone()
+    }
+}
+
+/// "선택한 컬럼만"이 지금 효력이 있는가(체크됨 + 표 모드).
+fn col_only_active(doc: &Document) -> bool {
+    doc.find_col_only && doc_delimiter(doc).is_some()
+}
+
+/// 검색을 시작할 수 없으면 그 이유. 찾기·바꾸기·추출이 공유한다.
+///
+/// 체크박스는 켜져 있는데 선택한 컬럼이 없으면 **전체를 찾지 않고 멈춘다.**
+/// 사용자는 한 컬럼만 바꾸려 한 것이므로, 전체로 넓히면 "모두 바꾸기"가 다른
+/// 컬럼까지 고쳐 버린다.
+fn find_blocked(doc: &Document) -> Option<&'static str> {
+    if effective_query(doc).is_empty() {
+        Some("Enter text to find")
+    } else if col_only_active(doc) && doc.selected_col.is_none() {
+        Some(FIND_NO_COLUMN_STATUS)
+    } else {
+        None
+    }
+}
+
+const FIND_NO_COLUMN_STATUS: &str = "Click a column header to select a column first";
+
 /// 뷰 모드에서 조용히 무시된다 — UI가 이미 그 버튼을 비활성화하지만,
 /// 단축키 경로도 같은 함수를 지나므로 여기서 한 번 더 막는다.
 fn apply_find_action(doc: &mut Document, act: FindAction) {
-    if effective_query(doc).is_empty() {
-        doc.find_status = "Enter text to find".to_owned();
+    if let Some(why) = find_blocked(doc) {
+        doc.find_status = why.to_owned();
         return;
     }
     match act {
@@ -3550,7 +3594,7 @@ fn apply_find_action(doc: &mut Document, act: FindAction) {
                 // — 스냅샷의 뜻이 "그때 그 검색어로 찾은 결과"이기 때문이다.
                 // `opts`를 그때 값으로 얼려 두는 것과 정확히 같은 규율이다.
                 query: effective_query(doc),
-                opts: doc.find_opts.clone(),
+                opts: effective_opts(doc),
                 rows,
             });
         }
@@ -3588,10 +3632,11 @@ fn search_from(
     let delim = doc_delimiter(doc);
     let get_line = |i: usize| logical_line(doc, i);
     let query = effective_query(doc);
+    let opts = effective_opts(doc);
     if forward {
-        crate::find::find_next(n, from, &query, &doc.find_opts, delim, get_line)
+        crate::find::find_next(n, from, &query, &opts, delim, get_line)
     } else {
-        crate::find::find_prev(n, from, &query, &doc.find_opts, delim, get_line)
+        crate::find::find_prev(n, from, &query, &opts, delim, get_line)
     }
 }
 
@@ -3635,8 +3680,13 @@ fn scan_all_matches(doc: &Document) -> Vec<u32> {
     if query.is_empty() {
         return Vec::new();
     }
-    let opts = &doc.find_opts;
+    let opts = &effective_opts(doc);
     let delim = doc_delimiter(doc);
+
+    // 컬럼 한정은 전용 경로로. Parquet은 바이트가 없어 아래 공통 폴백을 쓴다.
+    if let (Some(_), Some(d), None) = (opts.col, delim, &doc.parquet) {
+        return scan_column(doc, query, opts, d);
+    }
 
     match &doc.edit {
         // ---- 편집 모드: EditBuffer.lines 순회 ----
@@ -3803,6 +3853,66 @@ fn scan_all_matches(doc: &Document) -> Vec<u32> {
             }
         }
     }
+}
+
+/// "선택한 컬럼만" 전체 스캔. 행마다 그 컬럼의 바이트만 떼어 비교한다
+/// (`find::ColumnMatcher`). 계약은 `scan_all_matches`와 같다 — `matching_lines`와
+/// **같은 행 집합**, 행 오름차순.
+///
+/// 행끼리 독립이라 rayon으로 나눈다. `par_iter().filter().collect()`는 순서를
+/// 보존한다.
+fn scan_column(
+    doc: &Document,
+    query: &str,
+    opts: &crate::find::FindOptions,
+    delim: u8,
+) -> Vec<u32> {
+    use rayon::prelude::*;
+    if let Some(e) = &doc.edit {
+        // 편집 버퍼는 문서 인코딩과 무관하게 항상 UTF-8이다.
+        let m = crate::find::ColumnMatcher::new(query, opts, delim, Encoding::Utf8);
+        return (0..e.lines.len() as u32)
+            .into_par_iter()
+            .filter(|&i| {
+                let line = &e.lines[i as usize];
+                match &m {
+                    Some(m) => m.matches_row(line.as_bytes()),
+                    None => !crate::find::find_in_line_scoped(line, query, opts, Some(delim))
+                        .is_empty(),
+                }
+            })
+            .collect();
+    }
+    let (offsets, total_bytes) = doc.index.snapshot();
+    let bytes = doc.source.as_bytes();
+    let enc = doc.enc;
+    let m = crate::find::ColumnMatcher::new(query, opts, delim, enc);
+    (0..offsets.len() as u32)
+        .into_par_iter()
+        .filter(|&i| {
+            let Some((s, en)) = LineIndex::range_in(&offsets, total_bytes, i as usize) else {
+                return false;
+            };
+            let Some(raw) = bytes.get(s as usize..en as usize) else { return false };
+            match &m {
+                // BOM으로 시작하는 행은 `decode_line`이 BOM을 벗기므로(첫 셀의
+                // 따옴표 판정이 달라진다) 행째 디코딩한다.
+                Some(m) if encoding_rs::Encoding::for_bom(raw).is_none() => {
+                    let end = raw
+                        .iter()
+                        .rposition(|b| !matches!(b, b'\r' | b'\n'))
+                        .map_or(0, |p| p + 1);
+                    m.matches_row(&raw[..end])
+                }
+                _ => {
+                    // `decode_logical_line`과 같은 디코딩·개행 제거.
+                    let text = crate::parse::decode_line(raw, enc);
+                    let line = text.trim_end_matches(['\r', '\n']);
+                    !crate::find::find_in_line_scoped(line, query, opts, Some(delim)).is_empty()
+                }
+            }
+        })
+        .collect()
 }
 
 /// 찾기·정렬·내보내기 전에 **전체 컬럼**을 보게 한다.
@@ -4537,9 +4647,10 @@ fn replace_one(doc: &mut Document) {
     // 여기만 날 문자열을 보면 `\t`로 찾아 놓은 매치가 매번 재검증에 실패해
     // 바꾸기가 늘 "그냥 다음 찾기"로 흘러 버린다.
     let query = effective_query(doc);
+    let opts = effective_opts(doc);
     let target = doc.last_match.filter(|m| {
         logical_line(doc, m.line).is_some_and(|text| {
-            crate::find::find_in_line_scoped(&text, &query, &doc.find_opts, delim)
+            crate::find::find_in_line_scoped(&text, &query, &opts, delim)
                 .iter()
                 .any(|&(c, l)| c == m.col && l == m.len)
         })
@@ -4627,7 +4738,7 @@ fn replace_one(doc: &mut Document) {
 fn replace_all_in_doc(doc: &mut Document) {
     let query = effective_query(doc);
     let rep = effective_replacement(doc);
-    let opts = doc.find_opts.clone();
+    let opts = effective_opts(doc);
     let delim = doc_delimiter(doc);
     let Some(e) = doc.edit.as_mut() else { return };
     let (changed, total) = crate::find::replace_all(&e.lines, &query, &rep, &opts, delim);
@@ -4859,6 +4970,7 @@ fn build_extracted_doc(
         // (`extract_matching_rows`가 덮어쓴다) — 새 탭에서 같은 검색어로 Find
         // Next를 눌렀을 때 원본과 같은 것을 찾아야 한다.
         find_escapes: false,
+        find_col_only: false,
         last_match: None,
         find_status: String::new(),
         find_focus_pending: false,
@@ -4935,6 +5047,7 @@ fn hex_document(source: Arc<Source>, path: &Path) -> Document {
         replace_text: String::new(),
         find_opts: crate::find::FindOptions::default(),
         find_escapes: false,
+        find_col_only: false,
         last_match: None,
         find_status: String::new(),
         find_focus_pending: false,
@@ -5023,6 +5136,7 @@ fn parquet_document(
         replace_text: String::new(),
         find_opts: crate::find::FindOptions::default(),
         find_escapes: false,
+        find_col_only: false,
         last_match: None,
         find_status: String::new(),
         find_focus_pending: false,
@@ -5163,9 +5277,9 @@ impl App {
             return;
         }
         let Some(doc) = self.docs.get(self.active) else { return };
-        if effective_query(doc).is_empty() {
+        if let Some(why) = find_blocked(doc) {
             if let Some(doc) = self.doc_mut() {
-                doc.find_status = "Enter text to find".to_owned();
+                doc.find_status = why.to_owned();
             }
             return;
         }
@@ -5231,6 +5345,9 @@ impl App {
         let carry_query = doc.find_query.clone();
         let carry_opts = doc.find_opts.clone();
         let carry_escapes = doc.find_escapes;
+        // 컬럼 한정도 물려준다 — 추출본은 컬럼 구성이 원본과 같으므로 같은 번호가
+        // 같은 컬럼이다. 빠뜨리면 새 탭의 하이라이트가 다른 컬럼까지 칠한다.
+        let carry_col = (doc.selected_col, doc.find_col_only);
         let mut new_doc = build_extracted_doc(
             &lines,
             doc.enc,
@@ -5244,14 +5361,17 @@ impl App {
         // 위치까지 원본과 똑같이 그리려면 실제 스캔이 가장 단순·정확하다 —
         // "추출 = 새 탭에 Find All을 자동으로 한 셈"을 그대로 코드로 옮긴다.
         new_doc.find_query = carry_query;
-        new_doc.find_opts = carry_opts.clone();
+        new_doc.find_opts = carry_opts;
         new_doc.find_escapes = carry_escapes;
+        if carry_col.1 {
+            (new_doc.selected_col, new_doc.find_col_only) = carry_col;
+        }
         let hl_rows = scan_all_matches(&new_doc);
         new_doc.highlight = Some(Highlight {
             // 스냅샷에는 디코딩된 값(Find All과 같은 규율). 방금 세운 필드
             // 셋으로 계산하므로 `scan_all_matches`가 쓴 needle과 반드시 같다.
             query: effective_query(&new_doc),
-            opts: carry_opts,
+            opts: effective_opts(&new_doc),
             rows: hl_rows,
         });
         let n = hits.len();
@@ -5276,6 +5396,22 @@ impl App {
 /// 리터럴에서 만든 `Id`는 프레임을 넘어 안정적이다(egui의 관용 패턴).
 fn find_query_id() -> egui::Id {
     egui::Id::new("find_query_input")
+}
+
+/// 찾기 창에 보여 줄 선택 컬럼 이름. 헤더가 있으면 "번호 이름", 없으면 번호만.
+/// 선택한 컬럼이 없으면 None.
+fn find_column_label(doc: &Document, s: &crate::i18n::Strings, col_base: usize) -> Option<String> {
+    let c = doc.selected_col?;
+    let n = c + col_base;
+    let name = doc_delimiter(doc)
+        .filter(|_| doc.has_header)
+        .and_then(|d| parse_logical_line_edit(doc, 0, d))
+        .and_then(|h| h.into_iter().nth(c))
+        .filter(|h| !h.is_empty());
+    Some(match name {
+        Some(h) => format!("{n} {h}"),
+        None => s.filter_column_n.replace("{}", &n.to_string()),
+    })
 }
 
 /// Whole cell 라디오가 활성화되어야 하는가. 셀 개념은 표 모드
@@ -5506,7 +5642,12 @@ fn render_hex_find_panel(ctx: &egui::Context, doc: &mut Document, lang: crate::i
 ///
 /// 라벨은 `chrome_text`를 거친다. Body 텍스트 스타일이 데이터용 고정폭이라
 /// 그냥 `ui.label(s)`을 쓰면 UI 문구까지 데이터 폰트로 나온다.
-fn render_find_panel(ctx: &egui::Context, doc: &mut Document, lang: crate::i18n::Lang) -> Option<FindAction> {
+fn render_find_panel(
+    ctx: &egui::Context,
+    doc: &mut Document,
+    lang: crate::i18n::Lang,
+    col_base: usize,
+) -> Option<FindAction> {
     let s = crate::i18n::t(lang);
     if doc.hex.is_some() {
         return render_hex_find_panel(ctx, doc, lang);
@@ -5565,6 +5706,7 @@ fn render_find_panel(ctx: &egui::Context, doc: &mut Document, lang: crate::i18n:
             // 리셋한다 — 하이라이트를 새 옵션으로 맞추려면 Find All을 다시 누른다.
             let before = doc.find_opts.clone();
             let before_esc = doc.find_escapes;
+            let before_col_only = doc.find_col_only;
             let mut scope = doc.find_opts.scope;
             ui.horizontal(|ui| {
                 ui.radio_value(&mut scope, crate::find::MatchScope::Partial, s.find_partial);
@@ -5585,7 +5727,22 @@ fn render_find_panel(ctx: &egui::Context, doc: &mut Document, lang: crate::i18n:
                 ui.checkbox(&mut doc.find_escapes, s.find_escapes)
                     .on_hover_text(FIND_ESCAPES_TOOLTIP);
             });
-            if find_inputs_changed(&before, &doc.find_opts, before_esc, doc.find_escapes) {
+            // 컬럼 한정. 표 모드에서만 뜻이 있다(`whole_cell_enabled`와 같은 조건).
+            // 컬럼을 아직 안 골랐어도 켤 수 있다 — 켜고 나서 머리글을 눌러도 된다.
+            ui.add_enabled_ui(whole_cell_enabled(doc), |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut doc.find_col_only, s.find_col_only)
+                        .on_hover_text(s.find_col_only_tip);
+                    if col_only_active(doc) {
+                        let what = find_column_label(doc, s, col_base)
+                            .unwrap_or_else(|| s.find_col_only_none.to_owned());
+                        ui.add(egui::Label::new(crate::theme::chrome_text(what)).truncate());
+                    }
+                });
+            });
+            if find_inputs_changed(&before, &doc.find_opts, before_esc, doc.find_escapes)
+                || before_col_only != doc.find_col_only
+            {
                 doc.last_match = None;
                 doc.find_status.clear();
             }
@@ -7344,9 +7501,15 @@ fn effective_cell_rect(
     column_as_rect(col, data_start, line_count)
 }
 
+/// 이 컬럼의 셀이 하이라이트 대상인가. 한정이 없으면 전부 대상이다.
+fn cell_is_searched(opts: &crate::find::FindOptions, c: usize) -> bool {
+    opts.col.is_none_or(|only| only == c)
+}
+
 /// 표 셀 렌더에 필요한 찾기 하이라이트 컨텍스트. `render_table`이 프레임 시작에
 /// 한 번 스냅샷해 두고 셀마다 `paint_table_cell`에 참조로 넘긴다(인자 수를 줄여
 /// 셀 그리기 함수를 단순하게 유지).
+#[derive(Clone, Copy)]
 struct CellFind<'a> {
     /// 검색 중인가(검색어가 비어 있지 않은가). false면 기존 `Label` 경로 그대로.
     searching: bool,
@@ -7569,6 +7732,11 @@ fn render_table(
         opts: &find_opts,
         font_id: &font_id,
         text_color: cell_text_color,
+    };
+    // 컬럼을 한정해 찾은 스냅샷이면 다른 컬럼의 셀은 검색 중이 아닌 것처럼 그린다.
+    let cell_find_off = CellFind { searching: false, ..cell_find };
+    let cell_find_for = |c: usize| {
+        if cell_is_searched(&find_opts, c) { &cell_find } else { &cell_find_off }
     };
     // 편집 중 텍스트는 클로저 안에서 &mut로 써야 하므로 로컬 버퍼에 복사했다가
     // 클로저 종료 후 doc.cell_edit_text에 되돌린다(편집 중일 때만 복사).
@@ -7928,7 +8096,7 @@ fn render_table(
                                 cell_rect,
                                 fields.get(c).cloned().unwrap_or_default(),
                                 current_row,
-                                &cell_find,
+                                cell_find_for(c),
                             );
                             return;
                         }
@@ -7986,7 +8154,7 @@ fn render_table(
                             cell_rect,
                             fields.get(c).cloned().unwrap_or_default(),
                             current_row,
-                            &cell_find,
+                            cell_find_for(c),
                         );
 
                         // 셀 전체를 클릭/드래그 대상으로. 셀 뒤에 interact를 걸어
@@ -8126,6 +8294,11 @@ fn render_table(
         } else {
             Some(c)
         };
+        // 찾는 범위가 바뀌었으니 이전 컬럼 기준의 커서와 안내 문구를 버린다.
+        if doc.find_col_only {
+            doc.last_match = None;
+            doc.find_status.clear();
+        }
         doc.cell_sel = None;
         doc.cell_drag_active = false;
         doc.picked_rows.clear();
@@ -14879,6 +15052,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         // 빠른 경로를 타는지 먼저 확인(K-1 이전이면 false → 폴백).
         eprintln!(
@@ -14920,7 +15094,7 @@ mod tests {
         let brute: Vec<u32> = crate::find::matching_lines(
             n,
             &effective_query(doc),
-            &doc.find_opts,
+            &effective_opts(doc),
             delim,
             |i| logical_line(doc, i),
         )
@@ -14953,7 +15127,7 @@ mod tests {
                     for match_case in [true, false] {
                         let mut doc = scan_view_doc(lines, *enc, *sep);
                         doc.find_query = needle.to_owned();
-                        doc.find_opts = crate::find::FindOptions { match_case, scope };
+                        doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
                         assert_scan_equals_brute(&doc);
                     }
                 }
@@ -14974,7 +15148,7 @@ mod tests {
             ] {
                 for match_case in [true, false] {
                     doc.find_query = needle.to_owned();
-                    doc.find_opts = crate::find::FindOptions { match_case, scope };
+                    doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
                     assert_scan_equals_brute(doc);
                 }
             }
@@ -14996,7 +15170,7 @@ mod tests {
         {
             let mut doc = scan_view_doc(lines, Encoding::Utf8, SeparatorMode::Char(b','));
             doc.find_query = needle.to_owned();
-            doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+            doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
             // 고치기 전에는 이 지점에서 바이트 경로가 위음성으로 행 0을 놓쳤다.
             assert_scan_equals_brute(&doc);
             let got = scan_all_matches(&doc);
@@ -15025,6 +15199,7 @@ mod tests {
             view.find_opts = crate::find::FindOptions {
                 match_case: false,
                 scope: crate::find::MatchScope::Partial,
+                col: None,
             };
             assert_scan_equals_brute(&view);
         }
@@ -15037,6 +15212,7 @@ mod tests {
             doc.find_opts = crate::find::FindOptions {
                 match_case: false,
                 scope: crate::find::MatchScope::Partial,
+                col: None,
             };
             assert_scan_equals_brute(doc);
         }
@@ -15055,6 +15231,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         assert_eq!(scan_all_matches(&doc), vec![0, 2], "부분 매치 행은 빠진다");
         assert_scan_equals_brute(&doc);
@@ -15162,6 +15339,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         assert_scan_equals_brute(&doc);
         // 부분 걸침(hitting) 행은 결과에 없어야 한다.
@@ -15191,6 +15369,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         // 브루트포스와 같아야 한다(핵심 계약).
         assert_scan_equals_brute(&doc);
@@ -15208,6 +15387,7 @@ mod tests {
         doc2.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         assert_scan_equals_brute(&doc2);
         assert_eq!(
@@ -15229,6 +15409,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         assert_scan_equals_brute(&doc);
         assert_eq!(scan_all_matches(&doc), vec![1], "셀 전체가 John인 행만");
@@ -15246,6 +15427,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::Partial,
+            col: None,
         };
         assert_scan_equals_brute(&doc);
     }
@@ -15266,7 +15448,7 @@ mod tests {
                     crate::find::MatchScope::Partial,
                     crate::find::MatchScope::WholeCell,
                 ] {
-                    doc.find_opts = crate::find::FindOptions { match_case: true, scope };
+                    doc.find_opts = crate::find::FindOptions { match_case: true, scope, col: None };
                     assert_scan_equals_brute(&doc);
                 }
             }
@@ -15290,7 +15472,7 @@ mod tests {
             ] {
                 for match_case in [true, false] {
                     doc.find_query = needle.to_owned();
-                    doc.find_opts = crate::find::FindOptions { match_case, scope };
+                    doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
                     assert_scan_equals_brute(doc);
                 }
             }
@@ -15618,7 +15800,7 @@ mod tests {
                 let mut doc =
                     scan_view_doc(&refs, Encoding::Utf8, SeparatorMode::Char(b','));
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
                 assert_scan_equals_brute(&doc);
             }
         }
@@ -15628,6 +15810,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         let got = scan_all_matches(&doc);
         assert!(!got.is_empty(), "대소문자 변형 셀을 잡아야 한다");
@@ -15657,7 +15840,7 @@ mod tests {
         ] {
             for needle in ["hit", "HIT", "Hit", "a,hit", "aa", "AA", "a\"b"] {
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
                 assert_scan_equals_brute(doc);
             }
         }
@@ -15697,7 +15880,7 @@ mod tests {
                 ] {
                     let mut doc = scan_view_doc(lines, enc, SeparatorMode::Char(b','));
                     doc.find_query = needle.to_owned();
-                    doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+                    doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
                     assert_scan_equals_brute(&doc);
                 }
             }
@@ -15708,6 +15891,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         let got = scan_all_matches(&doc);
         assert_eq!(got, vec![0, 2], "셀 전체가 `인도네시아`인 행만");
@@ -15730,7 +15914,7 @@ mod tests {
                 let mut doc =
                     scan_view_doc(lines, Encoding::Utf8, SeparatorMode::Char(b','));
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
                 assert_scan_equals_brute(&doc);
             }
         }
@@ -15768,7 +15952,7 @@ mod tests {
             for needle in ["a", "A"] {
                 let mut doc = scan_view_doc(&refs, Encoding::Cp949, SeparatorMode::Char(b','));
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
                 // 브루트포스와 같아야 한다 — 트레일 바이트 위양성이 남으면 여기서 깨진다.
                 assert_scan_equals_brute(&doc);
             }
@@ -15779,6 +15963,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         let n = hangul.len() as u32;
         assert_eq!(
@@ -15827,7 +16012,7 @@ mod tests {
                 crate::find::MatchScope::WholeWord,
             ] {
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
                 assert_scan_equals_brute(doc);
             }
         }
@@ -15850,7 +16035,7 @@ mod tests {
                     crate::find::MatchScope::WholeCell,
                     crate::find::MatchScope::WholeWord,
                 ] {
-                    doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+                    doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
                     assert_scan_equals_brute(&doc);
                 }
             }
@@ -15872,7 +16057,7 @@ mod tests {
             crate::find::MatchScope::WholeWord,
         ] {
             doc.find_query = "hit".to_owned();
-            doc.find_opts = crate::find::FindOptions { match_case: false, scope };
+            doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
             assert_scan_equals_brute(&doc);
         }
     }
@@ -15942,6 +16127,7 @@ mod tests {
                 doc.find_opts = crate::find::FindOptions {
                     match_case,
                     scope: crate::find::MatchScope::WholeCell,
+                    col: None,
                 };
                 assert_scan_equals_brute(&doc);
                 // 편집 모드(같은 데이터).
@@ -15953,6 +16139,7 @@ mod tests {
                 ed.find_opts = crate::find::FindOptions {
                     match_case,
                     scope: crate::find::MatchScope::WholeCell,
+                    col: None,
                 };
                 assert_scan_equals_brute(ed);
             }
@@ -15964,6 +16151,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         assert_eq!(scan_all_matches(&doc), vec![0], "표시값 `aa`를 잡아야 한다");
         // 위양성도 값으로 못박는다.
@@ -15972,6 +16160,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         assert!(
             scan_all_matches(&doc).is_empty(),
@@ -15991,6 +16180,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::Partial,
+            col: None,
         };
         assert_scan_equals_brute(&doc);
         assert!(
@@ -16004,6 +16194,7 @@ mod tests {
         doc2.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::Partial,
+            col: None,
         };
         assert_eq!(scan_all_matches(&doc2), vec![1]);
         assert_scan_equals_brute(&doc2);
@@ -16026,6 +16217,7 @@ mod tests {
                 doc.find_opts = crate::find::FindOptions {
                     match_case,
                     scope: crate::find::MatchScope::WholeCell,
+                    col: None,
                 };
                 assert_scan_equals_brute(&doc);
                 assert_eq!(scan_all_matches(&doc), vec![1], "표시값 `aa`인 셀을 잡아야 한다");
@@ -16047,7 +16239,7 @@ mod tests {
         ] {
             for match_case in [true, false] {
                 doc.find_query = "é".to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case, scope };
+                doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
                 assert_scan_equals_brute(&doc);
                 assert!(
                     scan_all_matches(&doc).is_empty(),
@@ -16095,7 +16287,7 @@ mod tests {
                     for needle in needles {
                         let mut doc = scan_view_doc(&refs, enc, SeparatorMode::Char(b','));
                         doc.find_query = needle.to_owned();
-                        doc.find_opts = crate::find::FindOptions { match_case, scope };
+                        doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
                         assert_scan_equals_brute(&doc);
                     }
                 }
@@ -16114,7 +16306,7 @@ mod tests {
             for match_case in [true, false] {
                 for needle in needles {
                     doc.find_query = needle.to_owned();
-                    doc.find_opts = crate::find::FindOptions { match_case, scope };
+                    doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
                     assert_scan_equals_brute(doc);
                 }
             }
@@ -16332,13 +16524,13 @@ mod tests {
         // 셀 텍스트 "hitting"에서 needle "hit":
         let cell = "hitting";
         // Partial: 셀 안 부분 매치(col 0, len 3).
-        let partial = FindOptions { match_case: true, scope: MatchScope::Partial };
+        let partial = FindOptions { match_case: true, scope: MatchScope::Partial, col: None };
         assert_eq!(find_in_line_scoped(cell, "hit", &partial, None), vec![(0, 3)]);
         // WholeWord: "hitting"의 "hit"는 단어 일부라 매치 없음.
-        let word = FindOptions { match_case: true, scope: MatchScope::WholeWord };
+        let word = FindOptions { match_case: true, scope: MatchScope::WholeWord, col: None };
         assert!(find_in_line_scoped(cell, "hit", &word, None).is_empty());
         // WholeCell + delim=None: 셀 전체 == needle일 때만 → "hitting" != "hit" → 없음.
-        let whole = FindOptions { match_case: true, scope: MatchScope::WholeCell };
+        let whole = FindOptions { match_case: true, scope: MatchScope::WholeCell, col: None };
         assert!(find_in_line_scoped(cell, "hit", &whole, None).is_empty());
         // 셀 전체가 정확히 needle이면 WholeCell 매치.
         assert_eq!(find_in_line_scoped("hit", "hit", &whole, None), vec![(0, 3)]);
@@ -16458,7 +16650,8 @@ mod tests {
             doc.find_opts,
             crate::find::FindOptions {
                 match_case: false,
-                scope: crate::find::MatchScope::Partial
+                scope: crate::find::MatchScope::Partial,
+                col: None,
             }
         );
         assert!(!doc.show_find && doc.find_query.is_empty() && doc.last_match.is_none());
@@ -16656,7 +16849,7 @@ mod tests {
         }
         let _ = ctx.run(Default::default(), |ctx| {
             let doc = app.doc_mut().unwrap();
-            let act = render_find_panel(ctx, doc, crate::i18n::Lang::default());
+            let act = render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1);
             assert_eq!(act, None, "아무 버튼도 누르지 않았으면 인텐트도 없다");
         });
         assert!(
@@ -16677,7 +16870,7 @@ mod tests {
         // 첫 프레임: 창을 띄운다.
         let _ = ctx.run(Default::default(), |ctx| {
             let doc = app.doc_mut().unwrap();
-            let _ = render_find_panel(ctx, doc, crate::i18n::Lang::default());
+            let _ = render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1);
         });
         assert!(app.doc().unwrap().show_find, "사전 조건: 창이 열려 있다");
         // egui Window의 X 버튼 클릭을 직접 시뮬레이션하기보다, `open` 파라미터가
@@ -16735,10 +16928,12 @@ mod tests {
         let before = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::Partial,
+            col: None,
         };
         let after = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeWord,
+            col: None,
         };
         assert!(find_opts_changed(&before, &after), "scope가 바뀌면 참이어야 한다");
     }
@@ -16748,9 +16943,10 @@ mod tests {
         let before = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::Partial,
+            col: None,
         };
         let after =
-            crate::find::FindOptions { match_case: true, scope: crate::find::MatchScope::Partial };
+            crate::find::FindOptions { match_case: true, scope: crate::find::MatchScope::Partial, col: None };
         assert!(find_opts_changed(&before, &after), "match_case가 바뀌면 참이어야 한다");
     }
 
@@ -16759,6 +16955,7 @@ mod tests {
         let opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
+            col: None,
         };
         assert!(
             !find_opts_changed(&opts, &opts.clone()),
@@ -16788,7 +16985,7 @@ mod tests {
         }
         let _ = ctx.run(Default::default(), |ctx| {
             let doc = app.doc_mut().unwrap();
-            let _ = render_find_panel(ctx, doc, crate::i18n::Lang::default());
+            let _ = render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1);
         });
         assert_eq!(
             app.doc().unwrap().last_match,
@@ -16904,7 +17101,7 @@ mod tests {
                 });
                 status_top = status.response.rect.top();
                 let doc = app.doc_mut().unwrap();
-                let _ = render_find_panel(ctx, doc, crate::i18n::Lang::default());
+                let _ = render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1);
                 find_window_bottom = ctx
                     .memory(|m| m.area_rect(egui::Id::new("Find & Replace")))
                     .map(|r| r.bottom())
@@ -17416,7 +17613,7 @@ mod tests {
                                 doc.has_header = has_header;
                                 doc.find_query = needle.to_owned();
                                 doc.find_opts =
-                                    crate::find::FindOptions { match_case, scope };
+                                    crate::find::FindOptions { match_case, scope, col: None };
                             }
                             let doc = app.doc().unwrap();
                             let expected = old_way(doc);
@@ -17538,13 +17735,13 @@ mod tests {
         // 검색어가 빈 상태로 한 프레임.
         let _ = ctx.run(Default::default(), |ctx| {
             let doc = app.doc_mut().unwrap();
-            assert_eq!(render_find_panel(ctx, doc, crate::i18n::Lang::default()), None);
+            assert_eq!(render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1), None);
         });
         // 검색어가 있는 상태로 한 프레임(버튼이 활성화된 경로).
         app.doc_mut().unwrap().find_query = "hit".to_owned();
         let _ = ctx.run(Default::default(), |ctx| {
             let doc = app.doc_mut().unwrap();
-            assert_eq!(render_find_panel(ctx, doc, crate::i18n::Lang::default()), None, "클릭하지 않았으면 인텐트도 없다");
+            assert_eq!(render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1), None, "클릭하지 않았으면 인텐트도 없다");
         });
     }
 
@@ -21132,7 +21329,7 @@ mod tests {
         let mut action = None;
         let _ = ctx.run(Default::default(), |ctx| {
             let doc = app.doc_mut().unwrap();
-            action = render_find_panel(ctx, doc, crate::i18n::Lang::default());
+            action = render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1);
         });
         // 아무 것도 누르지 않은 프레임은 인텐트가 없다 — 스모크 확인.
         assert_eq!(action, None);
@@ -21144,7 +21341,7 @@ mod tests {
         }
         let _ = ctx.run(Default::default(), |ctx| {
             let doc = app.doc_mut().unwrap();
-            action = render_find_panel(ctx, doc, crate::i18n::Lang::default());
+            action = render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1);
         });
         assert_eq!(action, None, "포커스만 잡은 프레임은 아직 인텐트가 없다");
         // 이미 포커스가 있는 입력란에 Enter를 쳐서 Find Next를 낸다.
@@ -21160,7 +21357,7 @@ mod tests {
         };
         let _ = ctx.run(enter_input, |ctx| {
             let doc = app.doc_mut().unwrap();
-            action = render_find_panel(ctx, doc, crate::i18n::Lang::default());
+            action = render_find_panel(ctx, doc, crate::i18n::Lang::default(), 1);
         });
         assert_eq!(action, Some(FindAction::HexNext));
     }
@@ -21630,5 +21827,273 @@ mod tests {
             "Dave,Busan,22",
             "필터 해제 후 남아 있던 정렬 기준으로 전체가 물리적으로 재배열돼야 한다"
         );
+    }
+
+    // ---- "선택한 컬럼만" ----
+
+    /// 뷰/편집 × 인코딩 × 범위 × 대소문자 × 컬럼에서 빠른 경로 == 브루트포스.
+    #[test]
+    fn column_only_scan_matches_brute_force() {
+        use crate::find::{FindOptions, MatchScope};
+        let lines: &[&str] = &[
+            "\u{feff}\"hit,x\",hit",
+            "hit,서울,x",
+            "x,hit,hit",
+            "\"hit\",\"a,hit\",Hit",
+            "\"hi\"t,\"a\"\"b\",HIT",
+            "서울시,서울,hitting",
+            "",
+            "hit",
+            ",,hit",
+            "a\rhit,hit\r,x",
+        ];
+        for enc in [Encoding::Utf8, Encoding::Cp949, Encoding::Utf16Le, Encoding::Utf16Be] {
+            let mut doc = scan_view_doc(lines, enc, SeparatorMode::Char(b','));
+            doc.find_col_only = true;
+            for editing in [false, true] {
+                if editing {
+                    enter_edit_mode(&mut doc);
+                }
+                for needle in ["hit", "서울", "a\"b", "k", "é", ","] {
+                    for scope in [MatchScope::Partial, MatchScope::WholeWord, MatchScope::WholeCell] {
+                        for match_case in [true, false] {
+                            for col in 0..4 {
+                                doc.selected_col = Some(col);
+                                doc.find_query = needle.to_owned();
+                                doc.find_opts = FindOptions { match_case, scope, col: None };
+                                assert_scan_equals_brute(&doc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 다른 컬럼에만 검색어가 있는 행이 섞인 문서. 헤더 있음, 컬럼 1 선택.
+    fn col_only_app() -> App {
+        let mut app =
+            extract_test_app("id,city,memo\n1,서울,x\n2,부산,서울\n3,서울시,x\n4,\"서울\",부산\n".as_bytes());
+        let doc = app.doc_mut().unwrap();
+        doc.has_header = true;
+        doc.find_query = "서울".to_owned();
+        doc.find_col_only = true;
+        doc.selected_col = Some(1);
+        app
+    }
+
+    #[test]
+    fn column_only_extracts_rows_by_that_column() {
+        use crate::find::MatchScope;
+        let mut app = col_only_app();
+        app.extract_matching_rows();
+        assert_eq!(
+            read_all(&app.docs[1]),
+            v(&["id,city,memo", "1,서울,x", "3,서울시,x", "4,\"서울\",부산"]),
+            "부분 일치: memo에만 있는 2행은 빠진다"
+        );
+        app.active = 0;
+        app.doc_mut().unwrap().find_opts.scope = MatchScope::WholeCell;
+        app.extract_matching_rows();
+        assert_eq!(
+            read_all(&app.docs[2]),
+            v(&["id,city,memo", "1,서울,x", "4,\"서울\",부산"]),
+            "셀 전체: 서울시도 빠진다"
+        );
+        // 새 탭도 같은 컬럼에 한정돼 있어야 하이라이트와 다음 찾기가 맞는다.
+        let new = &app.docs[2];
+        assert_eq!((new.selected_col, new.find_col_only), (Some(1), true));
+        assert_eq!(new.highlight.as_ref().unwrap().opts.col, Some(1));
+        // 끄면 선택한 컬럼이 있어도 전체를 본다.
+        app.active = 0;
+        let doc = app.doc_mut().unwrap();
+        doc.find_col_only = false;
+        doc.find_opts.scope = MatchScope::Partial;
+        app.extract_matching_rows();
+        assert_eq!(doc_line_count(&app.docs[3]), 5);
+        assert_eq!(app.docs[3].selected_col, None);
+    }
+
+    #[test]
+    fn column_only_applies_to_every_find_action() {
+        let mut app = col_only_app();
+        let doc = app.doc_mut().unwrap();
+        apply_find_action(doc, FindAction::All);
+        assert_eq!(doc.highlight.as_ref().unwrap().rows, vec![1, 3, 4]);
+        let mut visited = Vec::new();
+        for _ in 0..4 {
+            apply_find_action(doc, FindAction::Next);
+            visited.push(doc.last_match.unwrap().line);
+        }
+        assert_eq!(visited, vec![1, 3, 4, 1], "memo만 맞는 2행은 건너뛴다");
+        apply_find_action(doc, FindAction::Prev);
+        assert_eq!(doc.last_match.unwrap().line, 4);
+
+        enter_edit_mode(doc);
+        doc.replace_text = "Z".to_owned();
+        doc.last_match = None;
+        apply_find_action(doc, FindAction::Next);
+        apply_find_action(doc, FindAction::ReplaceOne);
+        assert_eq!(doc.edit.as_ref().unwrap().lines[1], "1,Z,x");
+        apply_find_action(doc, FindAction::ReplaceAll);
+        assert_eq!(
+            doc.edit.as_ref().unwrap().lines,
+            v(&["id,city,memo", "1,Z,x", "2,부산,서울", "3,Z시,x", "4,\"Z\",부산"])
+        );
+    }
+
+    /// 다른 컬럼에서 잡아 둔 매치는 컬럼을 바꾼 뒤 바꾸기 대상이 아니다.
+    #[test]
+    fn column_only_replace_one_ignores_match_from_another_column() {
+        let mut app = col_only_app();
+        let doc = app.doc_mut().unwrap();
+        enter_edit_mode(doc);
+        doc.replace_text = "Z".to_owned();
+        apply_find_action(doc, FindAction::Next);
+        doc.selected_col = Some(2);
+        apply_find_action(doc, FindAction::ReplaceOne);
+        assert_eq!(doc.edit.as_ref().unwrap().lines[1], "1,서울,x", "컬럼 1은 그대로");
+        assert_eq!(doc.last_match.unwrap().line, 2, "컬럼 2의 매치로 옮겨 간다");
+    }
+
+    /// 체크했는데 컬럼을 안 골랐으면 전체로 넓히지 않고 멈춘다.
+    #[test]
+    fn column_only_without_selection_does_nothing() {
+        let mut app = col_only_app();
+        let doc = app.doc_mut().unwrap();
+        enter_edit_mode(doc);
+        doc.selected_col = None;
+        doc.replace_text = "Z".to_owned();
+        let before = doc.edit.as_ref().unwrap().lines.clone();
+        for act in [FindAction::All, FindAction::Next, FindAction::ReplaceOne, FindAction::ReplaceAll] {
+            doc.find_status.clear();
+            apply_find_action(doc, act);
+            assert_eq!(doc.find_status, FIND_NO_COLUMN_STATUS);
+        }
+        assert_eq!(doc.edit.as_ref().unwrap().lines, before);
+        assert!(doc.highlight.is_none() && doc.last_match.is_none());
+        app.extract_matching_rows();
+        assert_eq!(app.docs.len(), 1);
+        assert_eq!(app.docs[0].find_status, FIND_NO_COLUMN_STATUS);
+        // 텍스트 모드에는 컬럼이 없으므로 체크가 남아 있어도 그냥 찾는다.
+        let doc = app.doc_mut().unwrap();
+        doc.sep = SeparatorMode::None;
+        apply_find_action(doc, FindAction::All);
+        assert_eq!(doc.highlight.as_ref().unwrap().rows, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn column_only_highlights_only_that_column() {
+        let one = crate::find::FindOptions { col: Some(1), ..Default::default() };
+        assert_eq!([0, 1, 2].map(|c| cell_is_searched(&one, c)), [false, true, false]);
+        let all = crate::find::FindOptions::default();
+        assert!((0..3).all(|c| cell_is_searched(&all, c)));
+    }
+
+    #[test]
+    fn find_column_label_names_the_selected_column() {
+        let mut app = col_only_app();
+        let s = crate::i18n::t(crate::i18n::Lang::Ko);
+        let doc = app.doc_mut().unwrap();
+        assert_eq!(find_column_label(doc, s, 1).as_deref(), Some("2 city"));
+        doc.has_header = false;
+        assert_eq!(find_column_label(doc, s, 0).as_deref(), Some("1번째 열"));
+        doc.selected_col = None;
+        assert_eq!(find_column_label(doc, s, 1), None);
+    }
+
+    /// 찾기 창을 한 프레임 그리고 화면에 나온 (글, 자리)를 모은다.
+    fn find_panel_texts(
+        ctx: &egui::Context,
+        doc: &mut Document,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let text = t.galley.rows.iter().map(|r| r.text()).collect();
+                    out.push((text, t.galley.rect.translate(t.pos.to_vec2())));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { events, ..Default::default() };
+        let full = ctx.run(input, |ctx| {
+            let _ = render_find_panel(ctx, doc, crate::i18n::Lang::Ko, 1);
+        });
+        let mut out = Vec::new();
+        full.shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out
+    }
+
+    /// 체크박스를 실제로 눌러 켜고, 옆에 어느 컬럼인지 보이며, 이전 커서가
+    /// 지워지는지 본다.
+    #[test]
+    fn column_only_checkbox_click_toggles_and_names_the_column() {
+        let mut app = col_only_app();
+        let doc = app.doc_mut().unwrap();
+        doc.show_find = true;
+        doc.find_col_only = false;
+        doc.last_match = Some(crate::find::Match { line: 2, col: 0, len: 1 });
+        let ctx = egui::Context::default();
+        let click = |doc: &mut Document| {
+            find_panel_texts(&ctx, doc, vec![]);
+            let texts = find_panel_texts(&ctx, doc, vec![]);
+            let at = texts.iter().find(|(t, _)| t == "선택한 컬럼만").expect("체크박스").1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            find_panel_texts(&ctx, doc, vec![egui::Event::PointerMoved(at), button(true)]);
+            find_panel_texts(&ctx, doc, vec![button(false)]);
+            find_panel_texts(&ctx, doc, vec![])
+        };
+        let has = |texts: &[(String, egui::Rect)], want: &str| texts.iter().any(|(t, _)| t == want);
+
+        let texts = click(doc);
+        assert!(doc.find_col_only);
+        assert_eq!(doc.last_match, None, "찾는 범위가 바뀌면 커서를 버린다");
+        assert!(has(&texts, "2 city"), "어느 컬럼인지 보여야 한다: {texts:?}");
+        doc.selected_col = None;
+        let texts = find_panel_texts(&ctx, doc, vec![]);
+        assert!(has(&texts, "(컬럼 머리글을 클릭해 선택하세요)"), "{texts:?}");
+        // 텍스트 모드에서는 눌러도 바뀌지 않는다.
+        doc.sep = SeparatorMode::None;
+        click(doc);
+        assert!(doc.find_col_only, "비활성 체크박스");
+    }
+
+    /// `$env:TV_PERF_FILE="...csv"; $env:TV_PERF_COL="1"; $env:TV_PERF_QUERY="seoul";
+    /// cargo test --release perf_column_only_scan -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_column_only_scan() {
+        use crate::find::{FindOptions, MatchScope};
+        let Ok(path) = std::env::var("TV_PERF_FILE") else { return };
+        let col: usize = std::env::var("TV_PERF_COL").ok().and_then(|c| c.parse().ok()).unwrap_or(1);
+        let query = std::env::var("TV_PERF_QUERY").unwrap_or_else(|_| "seoul".to_owned());
+        let mut app = App::default();
+        app.open_path(Path::new(&path), &egui::Context::default());
+        let doc = app.doc_mut().unwrap();
+        doc.indexer.take().unwrap().join().unwrap();
+        doc.selected_col = Some(col);
+        doc.find_query = query;
+        for col_only in [false, true] {
+            doc.find_col_only = col_only;
+            for scope in [MatchScope::Partial, MatchScope::WholeCell, MatchScope::WholeWord] {
+                for match_case in [true, false] {
+                    if !col_only && scope == MatchScope::WholeWord && !match_case {
+                        continue; // 행 단위 디코딩 폴백이라 매우 느리다.
+                    }
+                    doc.find_opts = FindOptions { match_case, scope, col: None };
+                    let t = std::time::Instant::now();
+                    let n = scan_all_matches(doc).len();
+                    eprintln!("col_only={col_only} {scope:?} match_case={match_case}: {n} rows {:?}", t.elapsed());
+                }
+            }
+        }
     }
 }

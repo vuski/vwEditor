@@ -28,7 +28,7 @@ parquet 조회도 가능합니다.
 > 다른 백신들의 판정을 비교해 보세요.
 
 > 개인 도구로 만들어 쓰는 중입니다. Windows에서 실사용하며 다듬었고,
-> 890개 테스트가 붙어 있습니다. macOS·Linux는 빌드는 되지만
+> 905개 테스트가 붙어 있습니다. macOS·Linux는 빌드는 되지만
 > **실기 검증을 못 했습니다** — 아래 [플랫폼 지원](#플랫폼-지원)을 참고하세요.
 
 ## 기능
@@ -37,6 +37,7 @@ parquet 조회도 가능합니다.
 - **표 모드 / 텍스트 모드** — 구분자를 감지해 표로 보여주거나, 원문 그대로 봅니다.
 - **자동 감지** — 인코딩(BOM → UTF-8 → CP949), 구분자, 헤더 유무. 전부 수동으로 덮어쓸 수 있습니다.
 - **찾기·바꾸기** — 대소문자·전체 셀 일치 옵션. 전체 바꾸기는 899MB / 15.4M 행에서 약 0.25초.
+  "선택한 컬럼만"을 켜면 찾기·바꾸기·추출을 머리글로 선택한 컬럼에 한정합니다.
 - **추출** - 특정 문자열이 포함된 행만 추출할 수 있습니다.
 - **정렬** — 다중 키 정렬. 문자열/숫자 판별.
 - **컬럼 필터** — 헤더의 ▾로 엑셀식 자동 필터. 값 체크박스, 포함 검색, 숫자 범위(최소~최대).
@@ -134,7 +135,7 @@ sudo pacman -S noto-fonts-cjk
 ## 개발
 
 ```powershell
-cargo test              # 890개
+cargo test              # 905개
 cargo clippy --all-targets
 cargo build --release
 ```
@@ -183,7 +184,7 @@ line positions in the background. The scrollbar grows as indexing progresses.
 > [VirusTotal](https://www.virustotal.com) and compare verdicts across engines.
 
 > This is a personal tool I built for my own use. It has been refined through
-> daily use on Windows and carries 890 tests. macOS and Linux builds compile
+> daily use on Windows and carries 905 tests. macOS and Linux builds compile
 > but **have not been verified on real hardware** — see
 > [Platform Support](#platform-support) below.
 
@@ -193,6 +194,7 @@ line positions in the background. The scrollbar grows as indexing progresses.
 - **Table mode / text mode** — detects the delimiter and shows a table, or shows the raw text.
 - **Auto-detection** — encoding (BOM → UTF-8 → CP949), delimiter, header presence. All can be overridden manually.
 - **Find & replace** — case-sensitivity and whole-cell match options. Replace-all takes about 0.25s on 899MB / 15.4M rows.
+  "Selected column only" limits find, replace and extract to the column selected by its header.
 - **Extract** — pull out only the rows containing a given string.
 - **Sort** — multi-key sorting with string/numeric detection.
 - **Column filter** — Excel-style auto filter from the ▾ in each header: value checkboxes,
@@ -301,7 +303,7 @@ been able to verify them in those environments.
 ## Development
 
 ```powershell
-cargo test              # 890 tests
+cargo test              # 905 tests
 cargo clippy --all-targets
 cargo build --release
 ```
