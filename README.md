@@ -28,7 +28,7 @@ parquet 조회도 가능합니다.
 > 다른 백신들의 판정을 비교해 보세요.
 
 > 개인 도구로 만들어 쓰는 중입니다. Windows에서 실사용하며 다듬었고,
-> 905개 테스트가 붙어 있습니다. macOS·Linux는 빌드는 되지만
+> 933개 테스트가 붙어 있습니다. macOS·Linux는 빌드는 되지만
 > **실기 검증을 못 했습니다** — 아래 [플랫폼 지원](#플랫폼-지원)을 참고하세요.
 
 ## 기능
@@ -39,6 +39,8 @@ parquet 조회도 가능합니다.
 - **찾기·바꾸기** — 대소문자·전체 셀 일치 옵션. 전체 바꾸기는 899MB / 15.4M 행에서 약 0.25초.
   "선택한 컬럼만"을 켜면 찾기·바꾸기·추출을 머리글로 선택한 컬럼에 한정합니다.
 - **추출** - 특정 문자열이 포함된 행만 추출할 수 있습니다.
+- **컬럼 추출·고유값** — 머리글을 클릭해 컬럼을 고르고(Ctrl·Shift로 여러 개) 우클릭하면 복사, 새 탭으로 추출,
+  고유값(여러 컬럼이면 고유한 조합)과 개수 추출을 할 수 있습니다. 필터와 정렬이 걸려 있으면 보이는 행만 씁니다.
 - **정렬** — 다중 키 정렬. 문자열/숫자 판별.
 - **컬럼 필터** — 헤더의 ▾로 엑셀식 자동 필터. 값 체크박스, 포함 검색, 숫자 범위(최소~최대).
   여러 컬럼은 AND로 묶이고, 정렬과 함께 쓰면 필터된 행 안에서만 정렬합니다.
@@ -135,7 +137,7 @@ sudo pacman -S noto-fonts-cjk
 ## 개발
 
 ```powershell
-cargo test              # 905개
+cargo test              # 933개
 cargo clippy --all-targets
 cargo build --release
 ```
@@ -184,7 +186,7 @@ line positions in the background. The scrollbar grows as indexing progresses.
 > [VirusTotal](https://www.virustotal.com) and compare verdicts across engines.
 
 > This is a personal tool I built for my own use. It has been refined through
-> daily use on Windows and carries 905 tests. macOS and Linux builds compile
+> daily use on Windows and carries 933 tests. macOS and Linux builds compile
 > but **have not been verified on real hardware** — see
 > [Platform Support](#platform-support) below.
 
@@ -196,6 +198,9 @@ line positions in the background. The scrollbar grows as indexing progresses.
 - **Find & replace** — case-sensitivity and whole-cell match options. Replace-all takes about 0.25s on 899MB / 15.4M rows.
   "Selected column only" limits find, replace and extract to the column selected by its header.
 - **Extract** — pull out only the rows containing a given string.
+- **Column extract & unique values** — click a header to select a column (Ctrl/Shift for several), then right-click to
+  copy, open the columns in a new tab, or list unique values (unique combinations for several columns) with optional
+  counts. With a filter or sort applied, only the visible rows are used.
 - **Sort** — multi-key sorting with string/numeric detection.
 - **Column filter** — Excel-style auto filter from the ▾ in each header: value checkboxes,
   contains search, and a numeric range (min–max). Multiple columns combine with AND; combined
@@ -303,7 +308,7 @@ been able to verify them in those environments.
 ## Development
 
 ```powershell
-cargo test              # 905 tests
+cargo test              # 933 tests
 cargo clippy --all-targets
 cargo build --release
 ```

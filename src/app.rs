@@ -54,6 +54,13 @@ pub struct Document {
     pub custom_sep_input: String,
     /// 헤더 클릭으로 선택된 컬럼(표 모드에서만). 정렬 대상.
     pub selected_col: Option<usize>,
+    /// Ctrl/Shift+머리글 클릭으로 **두 개 이상** 고른 컬럼 전체(`selected_col`
+    /// 포함). 한 개 이하면 비어 있다. 직접 읽지 말고 `selected_cols(doc)`를 쓴다 —
+    /// `selected_col`만 지우거나 바꾼 곳이 있어도 거기서 함께 무효가 된다.
+    pub picked_cols: std::collections::BTreeSet<usize>,
+    /// 머리글 메뉴나 도구 메뉴가 남긴 "새 탭으로" 요청. 탭을 늘리는 일은
+    /// `Document` 안에서 할 수 없어 `App::run_column_request`가 거둬 간다.
+    pub column_request: Option<ColumnRequest>,
     /// 현재 적용된 정렬. None이면 원본 순서. **결과** 값이다 — 화살표 표시
     /// 등에 쓰고, "무엇을 정렬할지"는 `active_sort_specs`가 따로 들고 있다.
     pub sort: Option<SortState>,
@@ -138,7 +145,7 @@ pub struct Document {
     /// 말지 헷갈리게 된다(`effective_query` 주석 참조).
     pub find_escapes: bool,
     /// "선택한 컬럼만" 체크박스. 실제 한정은 `effective_opts`가 이 값과 지금
-    /// `selected_col`로 계산한다 — `find_opts.col`은 항상 None이고 직접 쓰지 않는다.
+    /// `selected_col`로 계산한다 — `find_opts.cols`는 항상 None이고 직접 쓰지 않는다.
     pub find_col_only: bool,
     /// 마지막으로 찾은 위치(다음 찾기의 기준). None이면 문서 처음부터.
     pub last_match: Option<crate::find::Match>,
@@ -407,6 +414,7 @@ fn needs_big_op_confirm(act: CellMenuAction, rows: usize) -> bool {
     matches!(
         act,
         CellMenuAction::Copy
+            | CellMenuAction::CopyWithHeader
             | CellMenuAction::Cut
             | CellMenuAction::Clear
             | CellMenuAction::DeleteRows
@@ -746,6 +754,8 @@ impl App {
             is_extracted,
             custom_sep_input,
             selected_col: None,
+            picked_cols: Default::default(),
+            column_request: None,
             sort: None,
             sort_job: None,
             active_sort_specs: Vec::new(),
@@ -1928,6 +1938,15 @@ impl eframe::App for App {
                                 ui.close_menu();
                             }
                         });
+                        ui.separator();
+                        // 머리글을 클릭해 컬럼을 선택해야 켜진다.
+                        let ready = self.doc().is_some_and(column_request_ready);
+                        if let Some(req) = column_request_buttons(ui, s, ready) {
+                            if let Some(doc) = self.doc_mut() {
+                                doc.column_request = Some(req);
+                            }
+                        }
+                        ui.separator();
                         if ui.button(s.menu_row_col_numbers).clicked() {
                             self.show_numbering_dialog = true;
                             ui.close_menu();
@@ -2059,7 +2078,7 @@ impl eframe::App for App {
                         doc.sort_job = None;
                         doc.selected_col = None;
                         // 한 컬럼에 한정한 하이라이트는 그 번호가 이제 다른 컬럼이다.
-                        if doc.highlight.as_ref().is_some_and(|h| h.opts.col.is_some()) {
+                        if doc.highlight.as_ref().is_some_and(|h| h.opts.cols.is_some()) {
                             doc.highlight = None;
                         }
                         // 컬럼 인덱스가 무의미해지므로 다중 정렬 기준도 초기화.
@@ -2380,7 +2399,7 @@ impl eframe::App for App {
             } else {
                 match doc.sep {
                     SeparatorMode::Char(delim) => {
-                        render_table(ui, doc, delim, row_base, col_base, clipboard)
+                        render_table(ui, doc, delim, row_base, col_base, clipboard, lang)
                     }
                     SeparatorMode::None => {
                         render_text(ui, doc, row_base, clipboard, tab_for_body, lang)
@@ -2388,6 +2407,9 @@ impl eframe::App for App {
                 }
             }
         });
+
+        // 컬럼 추출·고유값 요청(머리글 메뉴 또는 도구 메뉴). 새 탭을 연다.
+        self.run_column_request();
 
         // 다중 컬럼 정렬 다이얼로그(표시 중일 때만).
         if let Some(doc) = self.doc_mut() {
@@ -3046,6 +3068,10 @@ fn table_scroll_area_id(ui: &egui::Ui) -> egui::Id {
     ui.make_persistent_id(egui::Id::new("scroll_area"))
 }
 
+/// 표의 마지막 컬럼 뒤에 두는 빈 자리(px). 오른쪽 끝까지 스크롤했을 때 마지막
+/// 컬럼의 경계가 창 가장자리에 붙지 않아야 잡아서 넓힐 수 있다.
+const TABLE_END_PAD: f32 = 160.0;
+
 /// 뷰포트 오른쪽 `bar_rect`에 세로 스크롤바를 직접 그리고, 드래그/클릭을
 /// `scroll_id`로 지정한 안쪽 `ScrollArea`의 offset에 써넣는다.
 ///
@@ -3537,14 +3563,14 @@ fn effective_replacement(doc: &Document) -> String {
 }
 
 /// 실제 검색에 쓸 옵션. "선택한 컬럼만"이 켜져 있으면 지금 선택된 컬럼을
-/// `FindOptions::col`에 채운다. `effective_query`와 같은 규율로, 옵션을 소비하는
+/// `FindOptions::cols`에 채운다. `effective_query`와 같은 규율로, 옵션을 소비하는
 /// 지점은 전부 이 함수를 지난다 — `doc.find_opts`를 직접 쓰는 경로가 남으면 그
 /// 경로만 조용히 전체 컬럼을 본다(모두 바꾸기라면 데이터가 망가진다).
 ///
 /// 텍스트 모드에는 컬럼이 없으므로 한정하지 않는다.
 fn effective_opts(doc: &Document) -> crate::find::FindOptions {
     crate::find::FindOptions {
-        col: doc.selected_col.filter(|_| col_only_active(doc)),
+        cols: Some(selected_cols(doc)).filter(|c| col_only_active(doc) && !c.is_empty()),
         ..doc.find_opts.clone()
     }
 }
@@ -3562,7 +3588,7 @@ fn col_only_active(doc: &Document) -> bool {
 fn find_blocked(doc: &Document) -> Option<&'static str> {
     if effective_query(doc).is_empty() {
         Some("Enter text to find")
-    } else if col_only_active(doc) && doc.selected_col.is_none() {
+    } else if col_only_active(doc) && selected_cols(doc).is_empty() {
         Some(FIND_NO_COLUMN_STATUS)
     } else {
         None
@@ -3684,7 +3710,7 @@ fn scan_all_matches(doc: &Document) -> Vec<u32> {
     let delim = doc_delimiter(doc);
 
     // 컬럼 한정은 전용 경로로. Parquet은 바이트가 없어 아래 공통 폴백을 쓴다.
-    if let (Some(_), Some(d), None) = (opts.col, delim, &doc.parquet) {
+    if let (Some(_), Some(d), None) = (&opts.cols, delim, &doc.parquet) {
         return scan_column(doc, query, opts, d);
     }
 
@@ -4907,6 +4933,20 @@ fn build_extracted_doc(
         bytes.extend_from_slice(&crate::save::encode_bytes(line, enc));
         bytes.extend_from_slice(&nl_bytes);
     }
+    document_from_bytes(bytes, offsets, enc, sep, has_header, path_label)
+}
+
+/// 이미 인코딩된 바이트와 줄 시작 offset으로 뷰 모드 문서를 만든다
+/// (`build_extracted_doc`의 뒷부분). 컬럼 추출처럼 행이 수천만 개인 결과를
+/// 행마다 `String`으로 만들지 않고 곧바로 넘기기 위해 나눴다.
+fn document_from_bytes(
+    bytes: Vec<u8>,
+    offsets: Vec<u64>,
+    enc: Encoding,
+    sep: SeparatorMode,
+    has_header: bool,
+    path_label: String,
+) -> Document {
     let total = bytes.len() as u64;
     let src = Arc::new(Source::from_bytes(bytes));
     let index = LineIndex::new(total);
@@ -4936,6 +4976,8 @@ fn build_extracted_doc(
         // 아래는 전부 초기값 — 추출본은 원본의 선택/정렬/편집 상태를 물려받지
         // 않는다(추출 순서가 곧 원본 순서이므로 정렬도 없다).
         selected_col: None,
+        picked_cols: Default::default(),
+        column_request: None,
         sort: None,
         sort_job: None,
         active_sort_specs: Vec::new(),
@@ -5020,6 +5062,8 @@ fn hex_document(source: Arc<Source>, path: &Path) -> Document {
         is_extracted: false,
         custom_sep_input: String::new(),
         selected_col: None,
+        picked_cols: Default::default(),
+        column_request: None,
         sort: None,
         sort_job: None,
         active_sort_specs: Vec::new(),
@@ -5109,6 +5153,8 @@ fn parquet_document(
         is_extracted: false,
         custom_sep_input: ",".to_string(),
         selected_col: None,
+        picked_cols: Default::default(),
+        column_request: None,
         sort: None,
         sort_job: None,
         active_sort_specs: Vec::new(),
@@ -5347,7 +5393,7 @@ impl App {
         let carry_escapes = doc.find_escapes;
         // 컬럼 한정도 물려준다 — 추출본은 컬럼 구성이 원본과 같으므로 같은 번호가
         // 같은 컬럼이다. 빠뜨리면 새 탭의 하이라이트가 다른 컬럼까지 칠한다.
-        let carry_col = (doc.selected_col, doc.find_col_only);
+        let carry_col = (doc.selected_col, doc.picked_cols.clone(), doc.find_col_only);
         let mut new_doc = build_extracted_doc(
             &lines,
             doc.enc,
@@ -5363,8 +5409,8 @@ impl App {
         new_doc.find_query = carry_query;
         new_doc.find_opts = carry_opts;
         new_doc.find_escapes = carry_escapes;
-        if carry_col.1 {
-            (new_doc.selected_col, new_doc.find_col_only) = carry_col;
+        if carry_col.2 {
+            (new_doc.selected_col, new_doc.picked_cols, new_doc.find_col_only) = carry_col;
         }
         let hl_rows = scan_all_matches(&new_doc);
         new_doc.highlight = Some(Highlight {
@@ -5389,6 +5435,240 @@ impl App {
     }
 }
 
+/// 선택한 컬럼으로 새 탭을 만드는 요청.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnRequest {
+    /// 선택한 컬럼만 옮긴다.
+    Extract,
+    /// 고유값(2개 이상이면 고유한 조합). `count`면 개수 컬럼을 붙인다.
+    Unique { count: bool },
+}
+
+/// 지금 선택된 컬럼들(오름차순). `picked_cols`는 `selected_col`을 포함할 때만
+/// 유효하다(필드 주석 참조).
+fn selected_cols(doc: &Document) -> Vec<usize> {
+    match doc.selected_col {
+        None => Vec::new(),
+        Some(c) if doc.picked_cols.contains(&c) => doc.picked_cols.iter().copied().collect(),
+        Some(c) => vec![c],
+    }
+}
+
+/// 머리글 클릭 뒤의 컬럼 선택. 평소 클릭은 그 컬럼 하나(이미 혼자 선택돼 있으면
+/// 해제), Ctrl은 하나씩 담기/빼기, Shift는 기준 컬럼부터 클릭한 컬럼까지다.
+fn click_column(doc: &mut Document, c: usize, ctrl: bool, shift: bool) {
+    let cur = selected_cols(doc);
+    let (primary, cols): (Option<usize>, std::collections::BTreeSet<usize>) = if shift {
+        let a = doc.selected_col.unwrap_or(c);
+        (Some(a), (a.min(c)..=a.max(c)).collect())
+    } else if ctrl {
+        let mut cols: std::collections::BTreeSet<usize> = cur.into_iter().collect();
+        if cols.remove(&c) {
+            (cols.last().copied(), cols)
+        } else {
+            cols.insert(c);
+            (Some(c), cols)
+        }
+    } else if cur == [c] {
+        (None, Default::default())
+    } else {
+        (Some(c), Default::default())
+    };
+    doc.selected_col = primary;
+    doc.picked_cols = if cols.len() > 1 { cols } else { Default::default() };
+    // 찾는 범위가 바뀌었으니 이전 컬럼 기준의 커서와 안내 문구를 버린다.
+    if doc.find_col_only {
+        doc.last_match = None;
+        doc.find_status.clear();
+    }
+    // 셀·행 선택은 함께 지운다 — 컬럼을 고른 순간 사용자의 대상은 그 컬럼이고,
+    // 남은 셀 선택이 컬럼을 가리면 "머리글을 눌렀는데 복사되지 않는다".
+    doc.cell_sel = None;
+    doc.cell_drag_active = false;
+    doc.picked_rows.clear();
+}
+
+/// 컬럼 복사·추출이 대상으로 삼을 데이터 행. **화면에 보이는 것과 같다** —
+/// 필터가 있으면 걸러진 행만, 정렬돼 있으면 그 순서대로(헤더 제외).
+fn visible_rows(doc: &Document) -> crate::columns::RowSet<'_> {
+    use crate::columns::RowSet;
+    if let Some(f) = &doc.filter {
+        return RowSet::List(&f.matched);
+    }
+    if let Some(s) = doc.sort.as_ref().filter(|s| !s.permutation.is_empty()) {
+        return RowSet::List(&s.permutation);
+    }
+    let n = doc_line_count(doc);
+    RowSet::Range(usize::from(doc.has_header).min(n)..n)
+}
+
+/// 선택한 컬럼 `cols`를 읽을 표와, 그 표에서의 컬럼 번호를 만들어 `f`에 넘긴다.
+fn with_column_table<R>(
+    doc: &Document,
+    delim: u8,
+    cols: &[usize],
+    f: impl FnOnce(&crate::columns::Table, &[usize]) -> R,
+) -> Result<R, String> {
+    use crate::columns::{Rows, Table};
+    if let Some(e) = &doc.edit {
+        return Ok(f(&Table::new(Rows::Lines(&e.lines), delim), cols));
+    }
+    if let Some(pq) = &doc.parquet {
+        // 줄이 존재하지 않으므로 선택한 컬럼만 디코드해 줄로 만든다. 논리 행 0은
+        // 컬럼 이름이다(`ParquetDoc::row_line`과 같은 규약).
+        let mut pq = pq.borrow_mut();
+        let mut lines: Vec<String> = vec![String::new(); pq.total_rows() as usize + 1];
+        for (k, &c) in cols.iter().enumerate() {
+            let name = pq.column_names().get(c).cloned().unwrap_or_default();
+            let values = pq.column_values(c)?;
+            for (line, v) in lines.iter_mut().zip(std::iter::once(name).chain(values)) {
+                if k > 0 {
+                    line.push(delim as char);
+                }
+                let v = crate::parquet::sanitize_cell(&v);
+                line.push_str(&crate::parquet::quote_cell(&v, delim));
+            }
+        }
+        let idx: Vec<usize> = (0..cols.len()).collect();
+        return Ok(f(&Table::new(Rows::Lines(&lines), delim), &idx));
+    }
+    let (offsets, total) = doc.index.snapshot();
+    let rows = Rows::File { bytes: doc.source.as_bytes(), offsets: &offsets, total, enc: doc.enc };
+    Ok(f(&Table::new(rows, delim), cols))
+}
+
+/// 선택한 컬럼으로 "새 탭으로" 동작을 할 수 있는가. 인덱싱이 끝나기 전에는 앞부분만
+/// 조용히 추출되므로 막는다.
+fn column_request_ready(doc: &Document) -> bool {
+    doc_delimiter(doc).is_some() && !selected_cols(doc).is_empty() && doc_rows_ready(doc)
+}
+
+/// 선택한 컬럼으로 새 문서를 만든다. 조건이 안 되면 Ok(None).
+fn build_column_doc(
+    doc: &Document,
+    req: ColumnRequest,
+    s: &crate::i18n::Strings,
+) -> Result<Option<Document>, String> {
+    let Some(delim) = doc_delimiter(doc).filter(|_| column_request_ready(doc)) else {
+        return Ok(None);
+    };
+    let header = (doc.has_header && doc_line_count(doc) > 0).then_some(0);
+    let newline = match doc.edit.as_ref().map(|e| e.newline) {
+        Some(crate::edit::Newline::CrLf) => "\r\n",
+        _ => "\n",
+    };
+    let rows = visible_rows(doc);
+    let built = with_column_table(doc, delim, &selected_cols(doc), |t, cols| match req {
+        ColumnRequest::Extract => t.project(header, &rows, cols, doc.enc, newline),
+        ColumnRequest::Unique { count } => {
+            let name = count.then_some(s.col_count_name);
+            t.unique(header, &rows, cols, name, doc.enc, newline)
+        }
+    })?;
+    let prefix = match req {
+        ColumnRequest::Extract => "[col] ",
+        ColumnRequest::Unique { .. } => "[uniq] ",
+    };
+    // `extracted_label`이 붙인(또는 원본 추출 탭에 이미 있던) 접두사를 갈아 끼운다 —
+    // 추출을 거듭해도 접두사가 쌓이지 않는다. 이름 없는 문서는 `"[hit]"`만 온다.
+    let label = extracted_label(doc);
+    let name = match label.split_once(']') {
+        Some((_, rest)) => rest.trim_start(),
+        None => &label,
+    };
+    Ok(Some(document_from_bytes(
+        built.bytes,
+        built.offsets,
+        doc.enc,
+        doc.sep,
+        doc.has_header,
+        format!("{prefix}{name}").trim_end().to_owned(),
+    )))
+}
+
+/// 이 동작이 셀 사각형이 아니라 선택한 컬럼들을 대상으로 하는가.
+fn column_action_targets(doc: &Document, act: CellMenuAction) -> bool {
+    use CellMenuAction::{Clear, Copy, CopyWithHeader, Cut};
+    doc.cell_sel.is_none()
+        && !selected_cols(doc).is_empty()
+        && matches!(act, Copy | CopyWithHeader | Cut | Clear)
+}
+
+/// 컬럼이 선택된 상태의 복사·잘라내기·지우기. 처리했으면 true.
+///
+/// 대상은 선택한 **모든** 컬럼의 **보이는** 행이다. 잘라내기·지우기도 같은 행을
+/// 쓴다 — 복사는 걸러진 행만 하고 지우기는 숨은 행까지 하면 값을 잃는다.
+/// 복사는 뷰 모드에서도 된다.
+fn apply_column_action(
+    ui: &mut egui::Ui,
+    doc: &mut Document,
+    delim: u8,
+    clipboard: &mut String,
+    act: CellMenuAction,
+) -> bool {
+    use CellMenuAction::{Clear, CopyWithHeader, Cut};
+    if !column_action_targets(doc, act) {
+        return false;
+    }
+    let cols = selected_cols(doc);
+    if act != Clear {
+        let header = act == CopyWithHeader && doc.has_header;
+        let rows = visible_rows(doc);
+        let tsv = with_column_table(doc, delim, &cols, |t, cols| {
+            let body = t.tsv(&rows, cols);
+            if header {
+                let mut out = t.tsv(&crate::columns::RowSet::Range(0..1), cols);
+                if rows.len() > 0 {
+                    out.push('\n');
+                    out.push_str(&body);
+                }
+                out
+            } else {
+                body
+            }
+        });
+        let Ok(tsv) = tsv else { return true };
+        *clipboard = tsv.clone();
+        ui.output_mut(|o| o.copied_text = tsv);
+    }
+    if matches!(act, Cut | Clear) {
+        let rows = visible_rows(doc);
+        let mut rows: Vec<usize> = (0..rows.len()).map(|i| rows.get(i)).collect();
+        let Some(e) = doc.edit.as_mut() else { return true };
+        rows.retain(|&r| r < e.lines.len());
+        let before =
+            crate::edit::EditOp::Replace(rows.iter().map(|&r| (r, e.lines[r].clone())).collect());
+        for r in rows {
+            for &c in &cols {
+                crate::edit::clear_cells(&mut e.lines, r, c, r, c, delim);
+            }
+        }
+        if edit_op_differs_from_current(&before, &e.lines) {
+            e.undo.push(before);
+            e.dirty = true;
+        }
+    }
+    true
+}
+
+impl App {
+    /// 활성 문서에 남은 컬럼 요청을 거둬 새 탭을 연다.
+    fn run_column_request(&mut self) {
+        let Some(req) = self.doc_mut().and_then(|d| d.column_request.take()) else { return };
+        // 탭이 늘고 active가 바뀌는 동작이라 행 추출과 같은 잠금을 따른다.
+        if !extract_allowed(self) {
+            self.error = Some(EXTRACT_LOCKED_STATUS.to_owned());
+            return;
+        }
+        let Some(doc) = self.docs.get(self.active) else { return };
+        match build_column_doc(doc, req, crate::i18n::t(self.lang)) {
+            Ok(Some(new)) => self.add_document(new),
+            Ok(None) => {}
+            Err(e) => self.error = Some(e),
+        }
+    }
+}
+
 /// 찾기 입력란의 고정 `Id`. `update()`의 Escape 게이트(Minor 7 참조)가 "지금
 /// 포커스가 찾기 입력란 자신에 있는가"를 판정하려면 그 위젯의 Id가
 /// 필요한데, 위젯을 그리는 `render_find_panel`과 게이트를 보는 `update()`가
@@ -5398,20 +5678,25 @@ fn find_query_id() -> egui::Id {
     egui::Id::new("find_query_input")
 }
 
-/// 찾기 창에 보여 줄 선택 컬럼 이름. 헤더가 있으면 "번호 이름", 없으면 번호만.
+/// 찾기 창에 보여 줄 선택 컬럼 이름들. 헤더가 있으면 "번호 이름", 없으면 번호만.
 /// 선택한 컬럼이 없으면 None.
 fn find_column_label(doc: &Document, s: &crate::i18n::Strings, col_base: usize) -> Option<String> {
-    let c = doc.selected_col?;
-    let n = c + col_base;
-    let name = doc_delimiter(doc)
+    let cols = selected_cols(doc);
+    if cols.is_empty() {
+        return None;
+    }
+    let header = doc_delimiter(doc)
         .filter(|_| doc.has_header)
         .and_then(|d| parse_logical_line_edit(doc, 0, d))
-        .and_then(|h| h.into_iter().nth(c))
-        .filter(|h| !h.is_empty());
-    Some(match name {
-        Some(h) => format!("{n} {h}"),
-        None => s.filter_column_n.replace("{}", &n.to_string()),
-    })
+        .unwrap_or_default();
+    let name = |&c: &usize| {
+        let n = c + col_base;
+        match header.get(c).filter(|h| !h.is_empty()) {
+            Some(h) => format!("{n} {h}"),
+            None => s.filter_column_n.replace("{}", &n.to_string()),
+        }
+    };
+    Some(cols.iter().map(name).collect::<Vec<_>>().join(", "))
 }
 
 /// Whole cell 라디오가 활성화되어야 하는가. 셀 개념은 표 모드
@@ -6314,7 +6599,7 @@ fn render_confirm_big_column_op_dialog(ctx: &egui::Context, app: &mut App) {
         return;
     };
     let what = match pending.act {
-        CellMenuAction::Copy => "Copy",
+        CellMenuAction::Copy | CellMenuAction::CopyWithHeader => "Copy",
         CellMenuAction::Cut => "Cut",
         CellMenuAction::Clear => "Clear Contents",
         CellMenuAction::DeleteRows => "Delete Rows",
@@ -7423,12 +7708,8 @@ fn render_sort_controls(
         } else {
             doc.active_sort_specs = vec![spec];
             if doc.column_filters.is_empty() {
-                // 필터가 없으면 기존 그대로 `spawn_sort`(단일 컬럼 전용 —
-                // `extract_and_multi_sort`보다 정밀한 tie-break)를 직접 쓴다.
-                // `recompute_view`를 거치면 다중 정렬 경로(`spawn_multi_sort`)로
-                // 통일되어 8바이트를 넘는 동률 문자열의 미세한 정렬 정밀도가
-                // 떨어진다 — 필터와 조합할 때만 감수할 만한 트레이드오프이지,
-                // 필터 없는 일반 정렬까지 덩달아 바꿀 이유는 없다.
+                // 필터가 없으면 파일 전체를 컬럼 하나로 정렬한다. 순서는 다중 정렬
+                // 경로와 같다(`sort::sort_rows`를 같이 쓴다).
                 doc.sort_job = Some(sort::spawn_sort(
                     doc.source.clone(),
                     doc.index.clone(),
@@ -7450,11 +7731,33 @@ fn render_sort_controls(
     }
 }
 
+/// "새 탭으로" 세 항목. 머리글 우클릭 메뉴와 도구 메뉴가 함께 쓴다.
+fn column_request_buttons(
+    ui: &mut egui::Ui,
+    s: &crate::i18n::Strings,
+    enabled: bool,
+) -> Option<ColumnRequest> {
+    let mut picked = None;
+    for (label, req) in [
+        (s.col_extract, ColumnRequest::Extract),
+        (s.col_unique, ColumnRequest::Unique { count: false }),
+        (s.col_unique_count, ColumnRequest::Unique { count: true }),
+    ] {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            picked = Some(req);
+            ui.close_menu();
+        }
+    }
+    picked
+}
+
 /// 우클릭 컨텍스트 메뉴에서 고른 동작. 클로저 안에서는 doc을 가변으로 빌릴 수
 /// 없으므로 "무엇을 눌렀는지"만 기록해 두고, 테이블 클로저가 끝난 뒤 적용한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellMenuAction {
     Copy,
+    /// 컬럼 선택 전용: 컬럼 이름을 첫 줄에 붙여 복사한다.
+    CopyWithHeader,
     Cut,
     Paste,
     Clear,
@@ -7503,7 +7806,7 @@ fn effective_cell_rect(
 
 /// 이 컬럼의 셀이 하이라이트 대상인가. 한정이 없으면 전부 대상이다.
 fn cell_is_searched(opts: &crate::find::FindOptions, c: usize) -> bool {
-    opts.col.is_none_or(|only| only == c)
+    opts.cols.as_ref().is_none_or(|only| only.contains(&c))
 }
 
 /// 표 셀 렌더에 필요한 찾기 하이라이트 컨텍스트. `render_table`이 프레임 시작에
@@ -7602,7 +7905,8 @@ fn rect_contains(sel: (usize, usize, usize, usize), row: usize, col: usize) -> b
 }
 
 /// 표 모드 렌더: 라인번호 + 구분자로 분리한 필드 컬럼들.
-/// 헤더 클릭으로 컬럼을 선택하고, 정렬이 적용돼 있으면 permutation 순서로 렌더.
+/// 헤더 클릭(Ctrl·Shift로 여러 개)으로 컬럼을 선택하고, 정렬이 적용돼 있으면
+/// permutation 순서로 렌더.
 /// 편집 모드(`doc.edit.is_some()`)에서는 셀 편집/드래그 선택/우클릭 메뉴가 켜진다.
 fn render_table(
     ui: &mut egui::Ui,
@@ -7611,6 +7915,7 @@ fn render_table(
     row_base: usize,
     col_base: usize,
     clipboard: &mut String,
+    lang: crate::i18n::Lang,
 ) {
     use std::cell::{Cell, RefCell};
 
@@ -7667,7 +7972,7 @@ fn render_table(
     let data_rows = total_lines.saturating_sub(data_start);
 
     // 클로저에서 doc를 불변으로만 빌리기 위해, 렌더에 필요한 상태를 미리 뽑는다.
-    let selected_col = doc.selected_col;
+    let selected_cols_now = selected_cols(doc);
     // 정렬된 컬럼과 방향(헤더 화살표 표시용).
     let sorted_col_dir: Option<(usize, SortDir)> =
         doc.sort.as_ref().map(|s| (s.col, s.dir));
@@ -7685,6 +7990,12 @@ fn render_table(
     let view_row_count = permutation.map(|p| p.len()).unwrap_or(data_rows);
     // 헤더 클릭으로 새로 선택된 컬럼을 클로저 밖으로 전달하는 통로.
     let clicked_col: Cell<Option<usize>> = Cell::new(None);
+    // 머리글 우클릭: 메뉴가 열린 컬럼과, 메뉴에서 고른 동작.
+    let header_menu_col: Cell<Option<usize>> = Cell::new(None);
+    let header_copy: Cell<Option<CellMenuAction>> = Cell::new(None);
+    let header_request: Cell<Option<ColumnRequest>> = Cell::new(None);
+    let rows_ready = doc_rows_ready(doc);
+    let s = crate::i18n::t(lang);
     // 필터 아이콘이 지금 조건을 가진 컬럼인지(아이콘 강조용) 스냅샷.
     let filtered_cols: std::collections::HashSet<usize> =
         doc.column_filters.keys().copied().collect();
@@ -7867,6 +8178,8 @@ fn render_table(
         full.max,
     );
     let inner_scroll_id: Cell<Option<egui::Id>> = Cell::new(None);
+    // 마지막 컬럼의 오른쪽 끝(화면 x). 표 뒤에 둘 여백의 기준이다.
+    let last_col_right: Cell<f32> = Cell::new(table_rect.left());
     ui.allocate_ui_at_rect(table_rect, |ui| {
     egui::ScrollArea::horizontal()
         .id_source("render_table_hscroll")
@@ -7907,8 +8220,9 @@ fn render_table(
             });
             for c in 0..col_count {
                 header.col(|ui| {
-                    let selected = selected_col == Some(c);
+                    let selected = selected_cols_now.contains(&c);
                     let cell_rect = ui.max_rect();
+                    last_col_right.set(cell_rect.right());
                     // 오른쪽에 필터 아이콘(▾)을 위한 작은 사각형을 떼어낸다. 나머지
                     // (라벨) 영역만 "헤더 클릭 = 컬럼 선택"의 클릭 대상으로 삼아야
                     // 아이콘을 눌렀을 때 선택도 같이 토글되는 이중 반응을 막을 수
@@ -7949,7 +8263,9 @@ fn render_table(
                     };
                     let rich = egui::RichText::new(format!("{base}{arrow}")).strong();
                     ui.allocate_ui_at_rect(label_rect, |ui| {
-                        ui.add(egui::Label::new(rich).truncate());
+                        // 선택 가능한 라벨(egui 기본)은 글자 위의 클릭을 가로채
+                        // 머리글 클릭·우클릭이 글자 옆 빈 곳에서만 먹는다.
+                        ui.add(egui::Label::new(rich).truncate().selectable(false));
                     });
                     // 필터 아이콘. 평소엔 흰색으로 채워 옅게 보이다가, 이 컬럼에
                     // 조건이 걸리면 검정으로 채워 "지금 필터링 중"임을 알린다
@@ -8028,6 +8344,25 @@ fn render_table(
                     if resp.clicked() {
                         clicked_col.set(Some(c));
                     }
+                    // 여는 프레임에만 기록한다(셀 메뉴의 `menu_target`과 같은 이유).
+                    if resp.secondary_clicked() {
+                        header_menu_col.set(Some(c));
+                    }
+                    resp.context_menu(|ui| {
+                        for (label, act) in [
+                            (s.col_copy, CellMenuAction::Copy),
+                            (s.col_copy_header, CellMenuAction::CopyWithHeader),
+                        ] {
+                            if ui.add_enabled(rows_ready, egui::Button::new(label)).clicked() {
+                                header_copy.set(Some(act));
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if let Some(r) = column_request_buttons(ui, s, rows_ready) {
+                            header_request.set(Some(r));
+                        }
+                    });
                 });
             }
         })
@@ -8079,7 +8414,7 @@ fn render_table(
                         paint_cell_grid(ui, cell_rect);
                         // 선택된 컬럼은 셀 배경에 밝은 파란 음영(줄무늬 위에 반투명).
                         // gapless로 칠해야 셀 사이 틈이 흰 줄로 남지 않는다.
-                        if selected_col == Some(c) {
+                        if selected_cols_now.contains(&c) {
                             ui.painter().rect_filled(
                                 gapless_cell_rect(ui, cell_rect),
                                 0.0,
@@ -8264,6 +8599,16 @@ fn render_table(
                 }
             });
         });
+        // 가로 스크롤 내용의 오른쪽 끝을 정한다. 표가 화면보다 좁으면 이 값도
+        // 화면 안이라 스크롤이 생기지 않는다.
+        let mut right = last_col_right.get() + TABLE_END_PAD;
+        if ui.input(|i| i.pointer.any_down()) {
+            // 끝까지 스크롤한 채 컬럼을 줄이면 내용이 짧아져 offset이 당겨지고,
+            // 경계가 포인터에서 달아나 컬럼이 최소 폭까지 줄어든다. 누르고 있는
+            // 동안은 지금 보이는 자리까지 내용을 유지한다.
+            right = right.max(table_rect.right());
+        }
+        ui.expand_to_include_x(right);
         });
     });
     pinned_vscrollbar(
@@ -8284,24 +8629,36 @@ fn render_table(
     }
     doc.visible_rows = visible_row_count(avail_height, row_h);
 
-    // 클로저 종료 후 헤더 클릭 결과를 반영(같은 컬럼 재클릭이면 선택 해제 토글).
-    // 셀 사각 선택도 함께 지운다 — 컬럼을 고른 순간 사용자의 대상은 그 컬럼이고,
-    // 남아 있는 셀 선택이 `effective_cell_rect`에서 컬럼을 가려 버리면
-    // "헤더를 눌렀는데 컬럼이 복사되지 않는" 혼란이 생긴다.
+    // 클로저 종료 후 헤더 클릭 결과를 반영한다.
     if let Some(c) = clicked_col.get() {
-        doc.selected_col = if doc.selected_col == Some(c) {
-            None
+        click_column(doc, c, ctrl_down, shift_down);
+    }
+    // 머리글 메뉴: 선택 밖의 머리글에서 열었으면 그 컬럼을 선택한다. 선택 안이면
+    // 선택을 그대로 두되, 셀 선택이 컬럼을 가리지 않게 지운다.
+    if let Some(c) = header_menu_col.get() {
+        if selected_cols(doc).contains(&c) {
+            doc.cell_sel = None;
+            doc.picked_rows.clear();
         } else {
-            Some(c)
-        };
-        // 찾는 범위가 바뀌었으니 이전 컬럼 기준의 커서와 안내 문구를 버린다.
-        if doc.find_col_only {
-            doc.last_match = None;
-            doc.find_status.clear();
+            click_column(doc, c, false, false);
         }
-        doc.cell_sel = None;
-        doc.cell_drag_active = false;
-        doc.picked_rows.clear();
+    }
+    if let Some(act) = header_copy.get() {
+        apply_cell_menu_action(ui, doc, delim, clipboard, act, None);
+    }
+    if let Some(r) = header_request.get() {
+        doc.column_request = Some(r);
+    }
+    // 뷰 모드의 Ctrl+C는 선택한 컬럼 복사 하나뿐이다(셀 선택은 편집 모드에만 있고,
+    // 찾기가 남긴 행 표시는 사용자의 선택이 아니다).
+    if !editing
+        && rows_ready
+        && doc.cell_sel.is_none()
+        && !selected_cols(doc).is_empty()
+        && ui.memory(|m| m.focused().is_none())
+        && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+    {
+        apply_cell_menu_action(ui, doc, delim, clipboard, CellMenuAction::Copy, None);
     }
 
     // 필터 아이콘 클릭 → 드롭다운 토글. 같은 컬럼을 다시 누르면 닫고, 다른
@@ -8461,7 +8818,7 @@ fn render_table(
     // 대상이므로 단일 셀로 무너뜨리지 않는다(`effective_cell_rect`가 컬럼을
     // 사각 범위로 환산한다). 그래야 우클릭 메뉴에서도 컬럼 전체 복사가 된다.
     if let Some((lrow, c)) = menu_target.get() {
-        let column_targeted = doc.cell_sel.is_none() && doc.selected_col == Some(c);
+        let column_targeted = doc.cell_sel.is_none() && selected_cols(doc).contains(&c);
         let inside = doc.cell_sel.map_or(false, |s| rect_contains(s, lrow, c))
             || doc.picked_rows.contains(&lrow);
         if !inside && !column_targeted {
@@ -8596,9 +8953,12 @@ fn apply_cell_menu_action_confirmed(
         return;
     }
     let data_start = if doc.has_header { 1 } else { 0 };
-    let line_count = doc.edit.as_ref().map_or(0, |e| e.lines.len());
+    let line_count = doc_line_count(doc);
+    // 여러 컬럼이면 첫 컬럼이 붙여넣기·행 삽입의 기준이다. 복사·지우기는 아래
+    // `apply_column_action`이 선택한 컬럼 전부를 대상으로 처리한다.
+    let cols = selected_cols(doc);
     let Some((r0, c0, r1, c1)) =
-        effective_cell_rect(doc.cell_sel, doc.selected_col, data_start, line_count)
+        effective_cell_rect(doc.cell_sel, cols.first().copied(), data_start, line_count)
     else {
         return;
     };
@@ -8607,7 +8967,11 @@ fn apply_cell_menu_action_confirmed(
     // `pending_column_op.is_none()` 가드: 확인 다이얼로그가 이미 떠 있는 동안
     // 새 컬럼 연산 의도(두 번째 Ctrl+C, 메뉴 재클릭 등)를 받아 덮어쓰지 않는다
     // (다이얼로그가 비-모달 Window라 표 입력이 계속 처리되는 구조적 허점 보강).
-    let rows = r1.saturating_sub(r0) + 1;
+    let rows = if column_action_targets(doc, act) {
+        visible_rows(doc).len()
+    } else {
+        r1.saturating_sub(r0) + 1
+    };
     if !confirmed && needs_big_op_confirm(act, rows) {
         if doc.pending_column_op.is_none() {
             doc.pending_column_op = Some(PendingColumnOp {
@@ -8618,10 +8982,13 @@ fn apply_cell_menu_action_confirmed(
         }
         return;
     }
+    if apply_column_action(ui, doc, delim, clipboard, act) {
+        return;
+    }
     let Some(e) = doc.edit.as_mut() else { return };
 
     match act {
-        CellMenuAction::Copy => {
+        CellMenuAction::Copy | CellMenuAction::CopyWithHeader => {
             let tsv = crate::edit::cells_to_tsv(&e.lines, r0, c0, r1, c1, delim);
             *clipboard = tsv.clone();
             ui.output_mut(|o| o.copied_text = tsv);
@@ -8771,7 +9138,7 @@ fn apply_picked_cell_action(
             .join("\n")
     };
     match act {
-        CellMenuAction::Copy => {
+        CellMenuAction::Copy | CellMenuAction::CopyWithHeader => {
             let tsv = copy_rows(&e.lines);
             *clipboard = tsv.clone();
             ui.output_mut(|o| o.copied_text = tsv);
@@ -15052,7 +15419,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         // 빠른 경로를 타는지 먼저 확인(K-1 이전이면 false → 폴백).
         eprintln!(
@@ -15127,7 +15494,7 @@ mod tests {
                     for match_case in [true, false] {
                         let mut doc = scan_view_doc(lines, *enc, *sep);
                         doc.find_query = needle.to_owned();
-                        doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
+                        doc.find_opts = crate::find::FindOptions { match_case, scope, cols: None };
                         assert_scan_equals_brute(&doc);
                     }
                 }
@@ -15148,7 +15515,7 @@ mod tests {
             ] {
                 for match_case in [true, false] {
                     doc.find_query = needle.to_owned();
-                    doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
+                    doc.find_opts = crate::find::FindOptions { match_case, scope, cols: None };
                     assert_scan_equals_brute(doc);
                 }
             }
@@ -15170,7 +15537,7 @@ mod tests {
         {
             let mut doc = scan_view_doc(lines, Encoding::Utf8, SeparatorMode::Char(b','));
             doc.find_query = needle.to_owned();
-            doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+            doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
             // 고치기 전에는 이 지점에서 바이트 경로가 위음성으로 행 0을 놓쳤다.
             assert_scan_equals_brute(&doc);
             let got = scan_all_matches(&doc);
@@ -15199,7 +15566,7 @@ mod tests {
             view.find_opts = crate::find::FindOptions {
                 match_case: false,
                 scope: crate::find::MatchScope::Partial,
-                col: None,
+                cols: None,
             };
             assert_scan_equals_brute(&view);
         }
@@ -15212,7 +15579,7 @@ mod tests {
             doc.find_opts = crate::find::FindOptions {
                 match_case: false,
                 scope: crate::find::MatchScope::Partial,
-                col: None,
+                cols: None,
             };
             assert_scan_equals_brute(doc);
         }
@@ -15231,7 +15598,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         assert_eq!(scan_all_matches(&doc), vec![0, 2], "부분 매치 행은 빠진다");
         assert_scan_equals_brute(&doc);
@@ -15339,7 +15706,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         assert_scan_equals_brute(&doc);
         // 부분 걸침(hitting) 행은 결과에 없어야 한다.
@@ -15369,7 +15736,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         // 브루트포스와 같아야 한다(핵심 계약).
         assert_scan_equals_brute(&doc);
@@ -15387,7 +15754,7 @@ mod tests {
         doc2.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         assert_scan_equals_brute(&doc2);
         assert_eq!(
@@ -15409,7 +15776,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         assert_scan_equals_brute(&doc);
         assert_eq!(scan_all_matches(&doc), vec![1], "셀 전체가 John인 행만");
@@ -15427,7 +15794,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::Partial,
-            col: None,
+            cols: None,
         };
         assert_scan_equals_brute(&doc);
     }
@@ -15448,7 +15815,7 @@ mod tests {
                     crate::find::MatchScope::Partial,
                     crate::find::MatchScope::WholeCell,
                 ] {
-                    doc.find_opts = crate::find::FindOptions { match_case: true, scope, col: None };
+                    doc.find_opts = crate::find::FindOptions { match_case: true, scope, cols: None };
                     assert_scan_equals_brute(&doc);
                 }
             }
@@ -15472,7 +15839,7 @@ mod tests {
             ] {
                 for match_case in [true, false] {
                     doc.find_query = needle.to_owned();
-                    doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
+                    doc.find_opts = crate::find::FindOptions { match_case, scope, cols: None };
                     assert_scan_equals_brute(doc);
                 }
             }
@@ -15800,7 +16167,7 @@ mod tests {
                 let mut doc =
                     scan_view_doc(&refs, Encoding::Utf8, SeparatorMode::Char(b','));
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
                 assert_scan_equals_brute(&doc);
             }
         }
@@ -15810,7 +16177,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         let got = scan_all_matches(&doc);
         assert!(!got.is_empty(), "대소문자 변형 셀을 잡아야 한다");
@@ -15840,7 +16207,7 @@ mod tests {
         ] {
             for needle in ["hit", "HIT", "Hit", "a,hit", "aa", "AA", "a\"b"] {
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
                 assert_scan_equals_brute(doc);
             }
         }
@@ -15880,7 +16247,7 @@ mod tests {
                 ] {
                     let mut doc = scan_view_doc(lines, enc, SeparatorMode::Char(b','));
                     doc.find_query = needle.to_owned();
-                    doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+                    doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
                     assert_scan_equals_brute(&doc);
                 }
             }
@@ -15891,7 +16258,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         let got = scan_all_matches(&doc);
         assert_eq!(got, vec![0, 2], "셀 전체가 `인도네시아`인 행만");
@@ -15914,7 +16281,7 @@ mod tests {
                 let mut doc =
                     scan_view_doc(lines, Encoding::Utf8, SeparatorMode::Char(b','));
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
                 assert_scan_equals_brute(&doc);
             }
         }
@@ -15952,7 +16319,7 @@ mod tests {
             for needle in ["a", "A"] {
                 let mut doc = scan_view_doc(&refs, Encoding::Cp949, SeparatorMode::Char(b','));
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
                 // 브루트포스와 같아야 한다 — 트레일 바이트 위양성이 남으면 여기서 깨진다.
                 assert_scan_equals_brute(&doc);
             }
@@ -15963,7 +16330,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         let n = hangul.len() as u32;
         assert_eq!(
@@ -16012,7 +16379,7 @@ mod tests {
                 crate::find::MatchScope::WholeWord,
             ] {
                 doc.find_query = needle.to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+                doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
                 assert_scan_equals_brute(doc);
             }
         }
@@ -16035,7 +16402,7 @@ mod tests {
                     crate::find::MatchScope::WholeCell,
                     crate::find::MatchScope::WholeWord,
                 ] {
-                    doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+                    doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
                     assert_scan_equals_brute(&doc);
                 }
             }
@@ -16057,7 +16424,7 @@ mod tests {
             crate::find::MatchScope::WholeWord,
         ] {
             doc.find_query = "hit".to_owned();
-            doc.find_opts = crate::find::FindOptions { match_case: false, scope, col: None };
+            doc.find_opts = crate::find::FindOptions { match_case: false, scope, cols: None };
             assert_scan_equals_brute(&doc);
         }
     }
@@ -16127,7 +16494,7 @@ mod tests {
                 doc.find_opts = crate::find::FindOptions {
                     match_case,
                     scope: crate::find::MatchScope::WholeCell,
-                    col: None,
+                    cols: None,
                 };
                 assert_scan_equals_brute(&doc);
                 // 편집 모드(같은 데이터).
@@ -16139,7 +16506,7 @@ mod tests {
                 ed.find_opts = crate::find::FindOptions {
                     match_case,
                     scope: crate::find::MatchScope::WholeCell,
-                    col: None,
+                    cols: None,
                 };
                 assert_scan_equals_brute(ed);
             }
@@ -16151,7 +16518,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         assert_eq!(scan_all_matches(&doc), vec![0], "표시값 `aa`를 잡아야 한다");
         // 위양성도 값으로 못박는다.
@@ -16160,7 +16527,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         assert!(
             scan_all_matches(&doc).is_empty(),
@@ -16180,7 +16547,7 @@ mod tests {
         doc.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::Partial,
-            col: None,
+            cols: None,
         };
         assert_scan_equals_brute(&doc);
         assert!(
@@ -16194,7 +16561,7 @@ mod tests {
         doc2.find_opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::Partial,
-            col: None,
+            cols: None,
         };
         assert_eq!(scan_all_matches(&doc2), vec![1]);
         assert_scan_equals_brute(&doc2);
@@ -16217,7 +16584,7 @@ mod tests {
                 doc.find_opts = crate::find::FindOptions {
                     match_case,
                     scope: crate::find::MatchScope::WholeCell,
-                    col: None,
+                    cols: None,
                 };
                 assert_scan_equals_brute(&doc);
                 assert_eq!(scan_all_matches(&doc), vec![1], "표시값 `aa`인 셀을 잡아야 한다");
@@ -16239,7 +16606,7 @@ mod tests {
         ] {
             for match_case in [true, false] {
                 doc.find_query = "é".to_owned();
-                doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
+                doc.find_opts = crate::find::FindOptions { match_case, scope, cols: None };
                 assert_scan_equals_brute(&doc);
                 assert!(
                     scan_all_matches(&doc).is_empty(),
@@ -16287,7 +16654,7 @@ mod tests {
                     for needle in needles {
                         let mut doc = scan_view_doc(&refs, enc, SeparatorMode::Char(b','));
                         doc.find_query = needle.to_owned();
-                        doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
+                        doc.find_opts = crate::find::FindOptions { match_case, scope, cols: None };
                         assert_scan_equals_brute(&doc);
                     }
                 }
@@ -16306,7 +16673,7 @@ mod tests {
             for match_case in [true, false] {
                 for needle in needles {
                     doc.find_query = needle.to_owned();
-                    doc.find_opts = crate::find::FindOptions { match_case, scope, col: None };
+                    doc.find_opts = crate::find::FindOptions { match_case, scope, cols: None };
                     assert_scan_equals_brute(doc);
                 }
             }
@@ -16524,13 +16891,13 @@ mod tests {
         // 셀 텍스트 "hitting"에서 needle "hit":
         let cell = "hitting";
         // Partial: 셀 안 부분 매치(col 0, len 3).
-        let partial = FindOptions { match_case: true, scope: MatchScope::Partial, col: None };
+        let partial = FindOptions { match_case: true, scope: MatchScope::Partial, cols: None };
         assert_eq!(find_in_line_scoped(cell, "hit", &partial, None), vec![(0, 3)]);
         // WholeWord: "hitting"의 "hit"는 단어 일부라 매치 없음.
-        let word = FindOptions { match_case: true, scope: MatchScope::WholeWord, col: None };
+        let word = FindOptions { match_case: true, scope: MatchScope::WholeWord, cols: None };
         assert!(find_in_line_scoped(cell, "hit", &word, None).is_empty());
         // WholeCell + delim=None: 셀 전체 == needle일 때만 → "hitting" != "hit" → 없음.
-        let whole = FindOptions { match_case: true, scope: MatchScope::WholeCell, col: None };
+        let whole = FindOptions { match_case: true, scope: MatchScope::WholeCell, cols: None };
         assert!(find_in_line_scoped(cell, "hit", &whole, None).is_empty());
         // 셀 전체가 정확히 needle이면 WholeCell 매치.
         assert_eq!(find_in_line_scoped("hit", "hit", &whole, None), vec![(0, 3)]);
@@ -16651,7 +17018,7 @@ mod tests {
             crate::find::FindOptions {
                 match_case: false,
                 scope: crate::find::MatchScope::Partial,
-                col: None,
+                cols: None,
             }
         );
         assert!(!doc.show_find && doc.find_query.is_empty() && doc.last_match.is_none());
@@ -16928,12 +17295,12 @@ mod tests {
         let before = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::Partial,
-            col: None,
+            cols: None,
         };
         let after = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::WholeWord,
-            col: None,
+            cols: None,
         };
         assert!(find_opts_changed(&before, &after), "scope가 바뀌면 참이어야 한다");
     }
@@ -16943,10 +17310,10 @@ mod tests {
         let before = crate::find::FindOptions {
             match_case: false,
             scope: crate::find::MatchScope::Partial,
-            col: None,
+            cols: None,
         };
         let after =
-            crate::find::FindOptions { match_case: true, scope: crate::find::MatchScope::Partial, col: None };
+            crate::find::FindOptions { match_case: true, scope: crate::find::MatchScope::Partial, cols: None };
         assert!(find_opts_changed(&before, &after), "match_case가 바뀌면 참이어야 한다");
     }
 
@@ -16955,7 +17322,7 @@ mod tests {
         let opts = crate::find::FindOptions {
             match_case: true,
             scope: crate::find::MatchScope::WholeCell,
-            col: None,
+            cols: None,
         };
         assert!(
             !find_opts_changed(&opts, &opts.clone()),
@@ -17613,7 +17980,7 @@ mod tests {
                                 doc.has_header = has_header;
                                 doc.find_query = needle.to_owned();
                                 doc.find_opts =
-                                    crate::find::FindOptions { match_case, scope, col: None };
+                                    crate::find::FindOptions { match_case, scope, cols: None };
                             }
                             let doc = app.doc().unwrap();
                             let expected = old_way(doc);
@@ -19326,7 +19693,7 @@ mod tests {
             let _ = ctx.run(input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let doc = app.doc_mut().unwrap();
-                    render_table(ui, doc, b',', 0, 0, clip);
+                    render_table(ui, doc, b',', 0, 0, clip, crate::i18n::Lang::En);
                 });
             });
         };
@@ -19523,7 +19890,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let doc = app.doc_mut().unwrap();
                 if table {
-                    render_table(ui, doc, b',', 1, 0, clip);
+                    render_table(ui, doc, b',', 1, 0, clip, crate::i18n::Lang::En);
                 } else {
                     render_text(ui, doc, 1, clip, false, crate::i18n::Lang::En);
                 }
@@ -21860,7 +22227,7 @@ mod tests {
                             for col in 0..4 {
                                 doc.selected_col = Some(col);
                                 doc.find_query = needle.to_owned();
-                                doc.find_opts = FindOptions { match_case, scope, col: None };
+                                doc.find_opts = FindOptions { match_case, scope, cols: None };
                                 assert_scan_equals_brute(&doc);
                             }
                         }
@@ -21903,7 +22270,7 @@ mod tests {
         // 새 탭도 같은 컬럼에 한정돼 있어야 하이라이트와 다음 찾기가 맞는다.
         let new = &app.docs[2];
         assert_eq!((new.selected_col, new.find_col_only), (Some(1), true));
-        assert_eq!(new.highlight.as_ref().unwrap().opts.col, Some(1));
+        assert_eq!(new.highlight.as_ref().unwrap().opts.cols, Some(vec![1]));
         // 끄면 선택한 컬럼이 있어도 전체를 본다.
         app.active = 0;
         let doc = app.doc_mut().unwrap();
@@ -21984,7 +22351,7 @@ mod tests {
 
     #[test]
     fn column_only_highlights_only_that_column() {
-        let one = crate::find::FindOptions { col: Some(1), ..Default::default() };
+        let one = crate::find::FindOptions { cols: Some(vec![1]), ..Default::default() };
         assert_eq!([0, 1, 2].map(|c| cell_is_searched(&one, c)), [false, true, false]);
         let all = crate::find::FindOptions::default();
         assert!((0..3).all(|c| cell_is_searched(&all, c)));
@@ -22008,6 +22375,13 @@ mod tests {
         doc: &mut Document,
         events: Vec<egui::Event>,
     ) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput { events, ..Default::default() };
+        shape_texts(ctx.run(input, |ctx| {
+            let _ = render_find_panel(ctx, doc, crate::i18n::Lang::Ko, 1);
+        }))
+    }
+
+    fn shape_texts(full: egui::FullOutput) -> Vec<(String, egui::Rect)> {
         fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
             match s {
                 egui::Shape::Text(t) => {
@@ -22018,10 +22392,6 @@ mod tests {
                 _ => {}
             }
         }
-        let input = egui::RawInput { events, ..Default::default() };
-        let full = ctx.run(input, |ctx| {
-            let _ = render_find_panel(ctx, doc, crate::i18n::Lang::Ko, 1);
-        });
         let mut out = Vec::new();
         full.shapes.iter().for_each(|s| walk(&s.shape, &mut out));
         out
@@ -22088,11 +22458,448 @@ mod tests {
                     if !col_only && scope == MatchScope::WholeWord && !match_case {
                         continue; // 행 단위 디코딩 폴백이라 매우 느리다.
                     }
-                    doc.find_opts = FindOptions { match_case, scope, col: None };
+                    doc.find_opts = FindOptions { match_case, scope, cols: None };
                     let t = std::time::Instant::now();
                     let n = scan_all_matches(doc).len();
                     eprintln!("col_only={col_only} {scope:?} match_case={match_case}: {n} rows {:?}", t.elapsed());
                 }
+            }
+        }
+    }
+
+    // ---- 컬럼 여러 개 선택 · 복사 · 새 탭으로 · 고유값 ----
+
+    fn columns_app() -> App {
+        let mut app = extract_test_app(
+            "city,kind,n\n서울,a,1\n\"부,산\",b,2\n서울,a,3\n서울,b,4\n".as_bytes(),
+        );
+        let doc = app.doc_mut().unwrap();
+        doc.has_header = true;
+        // 작은 파일은 자동으로 편집 모드가 된다. 큰 파일처럼 뷰 모드에서 시작한다.
+        exit_edit_mode(doc);
+        app
+    }
+
+    fn pick_cols(app: &mut App, cols: &[usize]) {
+        let doc = app.doc_mut().unwrap();
+        for &c in cols {
+            click_column(doc, c, true, false);
+        }
+        assert_eq!(selected_cols(doc), cols);
+    }
+
+    #[test]
+    fn click_column_follows_ctrl_and_shift() {
+        let mut app = columns_app();
+        let doc = app.doc_mut().unwrap();
+        let mut step = |c, ctrl, shift| {
+            click_column(doc, c, ctrl, shift);
+            selected_cols(doc)
+        };
+        assert_eq!(step(1, false, false), [1]);
+        assert_eq!(step(1, false, false), [0usize; 0], "다시 누르면 해제");
+        assert_eq!(step(2, true, false), [2]);
+        assert_eq!(step(0, true, false), [0, 2], "누른 순서와 무관하게 컬럼 순서");
+        assert_eq!(step(0, true, false), [2]);
+        assert_eq!(step(0, false, true), [0, 1, 2]);
+        assert_eq!(step(1, false, true), [1, 2], "Shift를 이어 눌러도 기준은 처음 컬럼");
+        assert_eq!(step(1, false, false), [1], "여럿 중 하나를 그냥 누르면 그것만");
+        // 구분자 변경처럼 `selected_col`만 지우는 곳이 있어도 여러 개 선택이 남지 않는다.
+        click_column(doc, 2, true, false);
+        doc.selected_col = None;
+        assert!(selected_cols(doc).is_empty());
+    }
+
+    #[test]
+    fn column_requests_open_new_tabs() {
+        let mut app = columns_app();
+        app.lang = crate::i18n::Lang::Ko;
+        pick_cols(&mut app, &[0, 1]);
+        let mut run = |req| {
+            app.active = 0;
+            app.doc_mut().unwrap().column_request = Some(req);
+            app.run_column_request();
+            let doc = app.doc().unwrap();
+            assert!(doc.has_header && doc.sep == SeparatorMode::Char(b','));
+            (doc.path_label.split(' ').next().unwrap().to_owned(), read_all(doc))
+        };
+        assert_eq!(
+            run(ColumnRequest::Extract),
+            (
+                "[col]".to_owned(),
+                v(&["city,kind", "서울,a", "\"부,산\",b", "서울,a", "서울,b"])
+            )
+        );
+        assert_eq!(
+            run(ColumnRequest::Unique { count: false }),
+            ("[uniq]".to_owned(), v(&["city,kind", "서울,a", "\"부,산\",b", "서울,b"]))
+        );
+        assert_eq!(
+            run(ColumnRequest::Unique { count: true }).1,
+            v(&["city,kind,개수", "서울,a,2", "\"부,산\",b,1", "서울,b,1"])
+        );
+        assert_eq!(app.docs.len(), 4);
+        // 추출 탭에서 다시 추출해도 접두사가 쌓이지 않는다.
+        let doc = app.doc_mut().unwrap();
+        let base = doc.path_label.strip_prefix("[uniq] ").unwrap().to_owned();
+        doc.selected_col = Some(0);
+        doc.column_request = Some(ColumnRequest::Extract);
+        app.run_column_request();
+        assert_eq!(app.doc().unwrap().path_label, format!("[col] {base}"));
+    }
+
+    /// 새 탭은 저장·편집할 수 있는 정상 문서다(편집 모드로 들어가도 내용이 같다).
+    #[test]
+    fn column_request_result_is_editable() {
+        for enc in [Encoding::Utf8, Encoding::Cp949, Encoding::Utf16Le] {
+            let mut app = App::default();
+            let mut doc = scan_view_doc(&["서울,가", "부산,나"], enc, SeparatorMode::Char(b','));
+            doc.selected_col = Some(1);
+            doc.column_request = Some(ColumnRequest::Extract);
+            app.add_document(doc);
+            app.run_column_request();
+            let doc = app.doc_mut().unwrap();
+            assert_eq!(doc.enc, enc);
+            assert_eq!(read_all(doc), v(&["가", "나"]));
+            enter_edit_mode(doc);
+            assert_eq!(doc.edit.as_ref().unwrap().lines, v(&["가", "나"]));
+        }
+    }
+
+    /// 작은 UTF-16 파일은 열자마자 편집 모드가 된다. 그 상태로 기본값 저장을
+    /// 하면 원본과 바이트까지 같아야 한다(열고 저장만 해도 깨지던 문제).
+    #[test]
+    fn utf16_file_survives_open_and_save() {
+        for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            for nl in ["\n", "\r\n"] {
+                let text = format!("\u{FEFF}이름,city{nl}가,서울{nl}나,부산{nl}");
+                let original = crate::save::encode_bytes(&text, enc);
+                let p = temp(&original);
+                let mut app = App::default();
+                app.open_path(&p, &egui::Context::default());
+                let doc = app.doc().unwrap();
+                assert_eq!(doc.enc, enc);
+                let lines = doc.edit.as_ref().expect("자동 편집 모드").lines.clone();
+                assert_eq!(lines, v(&["이름,city", "가,서울", "나,부산"]));
+                app.init_save_defaults();
+                let opts = crate::save::SaveOptions {
+                    enc: app.save_enc,
+                    bom: app.save_bom,
+                    newline: app.save_newline,
+                };
+                let out = temp(b"");
+                crate::save::write_file(&out, &lines, &opts, None).unwrap();
+                assert_eq!(std::fs::read(&out).unwrap(), original, "{enc:?} {nl:?}");
+                drop(app);
+                std::fs::remove_file(&p).ok();
+                std::fs::remove_file(&out).ok();
+            }
+        }
+    }
+
+    /// 필터·정렬이 걸려 있으면 화면에 보이는 행만, 보이는 순서로.
+    #[test]
+    fn column_request_follows_the_visible_rows() {
+        let mut app = columns_app();
+        pick_cols(&mut app, &[2]);
+        let doc = app.doc_mut().unwrap();
+        doc.filter = Some(crate::filter::FilterState { matched: vec![4, 1] });
+        doc.column_request = Some(ColumnRequest::Extract);
+        app.run_column_request();
+        assert_eq!(read_all(app.doc().unwrap()), v(&["n", "4", "1"]));
+    }
+
+    #[test]
+    fn column_request_is_refused_when_not_ready() {
+        let mut app = columns_app();
+        let doc = app.doc_mut().unwrap();
+        assert!(!column_request_ready(doc), "선택한 컬럼이 없다");
+        doc.column_request = Some(ColumnRequest::Extract);
+        app.run_column_request();
+        assert_eq!(app.docs.len(), 1);
+        pick_cols(&mut app, &[0]);
+        let doc = app.doc_mut().unwrap();
+        assert!(column_request_ready(doc));
+        doc.index.set_phase(Phase::Priming);
+        assert!(!column_request_ready(doc), "인덱싱 중이면 앞부분만 나온다");
+        doc.index.set_phase(Phase::Complete);
+        // 다이얼로그가 떠 있으면 탭을 늘리지 않는다.
+        app.show_save_dialog = true;
+        app.doc_mut().unwrap().column_request = Some(ColumnRequest::Extract);
+        app.run_column_request();
+        assert_eq!(app.docs.len(), 1);
+        assert_eq!(app.error.as_deref(), Some(EXTRACT_LOCKED_STATUS));
+    }
+
+    /// Parquet: 컬럼 이름이 헤더가 되고, 화면 밖 컬럼이어도 값이 나온다.
+    #[test]
+    fn column_request_works_on_parquet() {
+        let p = crate::parquet::testutil::temp_path("colreq");
+        crate::parquet::testutil::write_simple(&p, vec![1, 2, 1], vec![Some("a,b"), None, Some("a,b")]);
+        let mut app = App::default();
+        app.open_path(&p, &egui::Context::default());
+        let doc = app.doc_mut().expect("parquet 문서");
+        let all = {
+            widen_parquet_to_all_columns(doc);
+            read_all(doc)
+        };
+        doc.parquet.as_ref().unwrap().borrow_mut().set_visible_columns(Some(vec![0]));
+        doc.selected_col = Some(1);
+        doc.column_request = Some(ColumnRequest::Extract);
+        app.run_column_request();
+        let got = read_all(app.doc().unwrap());
+        let want: Vec<String> = all
+            .iter()
+            .map(|l| crate::parquet::quote_cell(&crate::parse::split_fields(l, b',')[1], b','))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 4);
+    }
+
+    fn column_action(app: &mut App, act: CellMenuAction) -> String {
+        let mut clip = String::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_cell_menu_action(ui, app.doc_mut().unwrap(), b',', &mut clip, act, None);
+            });
+        });
+        clip
+    }
+
+    /// 뷰 모드에서도 복사되고, 새 파일에 붙여넣으면 탭으로 나뉜 값이 들어간다.
+    #[test]
+    fn column_copy_works_in_view_mode_and_pastes_into_a_new_file() {
+        let mut app = columns_app();
+        pick_cols(&mut app, &[0, 2]);
+        assert!(app.doc().unwrap().edit.is_none());
+        assert_eq!(column_action(&mut app, CellMenuAction::Copy), "서울\t1\n부,산\t2\n서울\t3\n서울\t4");
+        let clip = column_action(&mut app, CellMenuAction::CopyWithHeader);
+        assert_eq!(clip, "city\tn\n서울\t1\n부,산\t2\n서울\t3\n서울\t4");
+        let mut new = new_document();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_text_intent(ui, &mut new, &mut String::new(), TextEditIntent::Paste(clip.clone()));
+            });
+        });
+        new.sep = SeparatorMode::Char(b'\t');
+        assert_eq!(parse_logical_line_edit(&new, 2, b'\t').unwrap(), v(&["부,산", "2"]));
+    }
+
+    /// 잘라내기·지우기는 선택한 컬럼 전부의 **보이는** 행만 건드리고, 한 번에 되돌아온다.
+    #[test]
+    fn column_cut_clears_every_selected_column_of_visible_rows() {
+        let mut app = columns_app();
+        pick_cols(&mut app, &[0, 2]);
+        let doc = app.doc_mut().unwrap();
+        enter_edit_mode(doc);
+        let before = doc.edit.as_ref().unwrap().lines.clone();
+        doc.filter = Some(crate::filter::FilterState { matched: vec![1, 3] });
+        assert_eq!(column_action(&mut app, CellMenuAction::Cut), "서울\t1\n서울\t3");
+        let e = app.doc_mut().unwrap().edit.as_mut().unwrap();
+        assert_eq!(e.lines, v(&["city,kind,n", ",a,", &before[2], ",a,", &before[4]]));
+        assert!(e.undo.undo(&mut e.lines));
+        assert_eq!(e.lines, before);
+    }
+
+    /// "선택한 컬럼만" 찾기는 고른 컬럼 전부를 본다.
+    #[test]
+    fn column_only_find_uses_every_selected_column() {
+        let mut app = extract_test_app(b"a,b,c\nhit,x,x\nx,hit,x\nx,x,hit\n");
+        pick_cols(&mut app, &[0, 2]);
+        let doc = app.doc_mut().unwrap();
+        doc.has_header = true;
+        doc.find_col_only = true;
+        doc.find_query = "hit".to_owned();
+        assert_eq!(scan_all_matches(doc), [1, 3]);
+        assert_scan_equals_brute(doc);
+        assert_eq!(
+            find_column_label(doc, crate::i18n::t(crate::i18n::Lang::Ko), 1).as_deref(),
+            Some("1 a, 3 c")
+        );
+    }
+
+    /// 실제 클릭: Ctrl+머리글로 둘을 고르고 뷰 모드에서 Ctrl+C, 우클릭 메뉴로 새 탭 요청.
+    #[test]
+    fn header_clicks_select_copy_and_request() {
+        let mut app = columns_app();
+        let ctx = egui::Context::default();
+        let mut clip = String::new();
+        let (m0, ctrl) = (egui::Modifiers::NONE, egui::Modifiers::CTRL);
+        for _ in 0..2 {
+            gutter_frame(&mut app, &ctx, true, vec![], &mut clip);
+        }
+        // `#` 열 뒤로 데이터 컬럼이 같은 폭으로 이어진다. 머리글 왼쪽 글자 위를 누른다.
+        let texts = table_texts(&mut app, &ctx, vec![], m0);
+        let at = |want: &str| {
+            let r = texts.iter().find(|(t, _)| t == want).unwrap_or_else(|| panic!("{want}: {texts:?}")).1;
+            egui::pos2(r.left() + 4.0, r.center().y)
+        };
+        let btn = |pos, button, pressed, modifiers| egui::Event::PointerButton { pos, button, pressed, modifiers };
+        use egui::PointerButton::{Primary, Secondary};
+        for (name, m) in [("0 city", m0), ("2 n", ctrl)] {
+            let p = at(name);
+            gutter_frame_mod(&mut app, &ctx, true, vec![egui::Event::PointerMoved(p), btn(p, Primary, true, m)], m, &mut clip);
+            gutter_frame_mod(&mut app, &ctx, true, vec![btn(p, Primary, false, m)], m, &mut clip);
+        }
+        assert_eq!(selected_cols(app.doc().unwrap()), [0, 2]);
+        gutter_frame_mod(&mut app, &ctx, true, vec![egui::Event::Copy], ctrl, &mut clip);
+        assert_eq!(clip.lines().next(), Some("서울\t1"));
+
+        // 선택 안의 머리글을 우클릭하면 선택이 유지된다.
+        let p = at("2 n");
+        gutter_frame(&mut app, &ctx, true, vec![egui::Event::PointerMoved(p), btn(p, Secondary, true, m0)], &mut clip);
+        gutter_frame(&mut app, &ctx, true, vec![btn(p, Secondary, false, m0)], &mut clip);
+        gutter_frame(&mut app, &ctx, true, vec![], &mut clip);
+        assert_eq!(selected_cols(app.doc().unwrap()), [0, 2]);
+        let menu = table_texts(&mut app, &ctx, vec![], m0);
+        let item = crate::i18n::t(crate::i18n::Lang::En).col_unique;
+        let q = menu.iter().find(|(t, _)| t == item).unwrap_or_else(|| panic!("{menu:?}")).1.center();
+        gutter_frame(&mut app, &ctx, true, vec![egui::Event::PointerMoved(q), btn(q, Primary, true, m0)], &mut clip);
+        gutter_frame(&mut app, &ctx, true, vec![btn(q, Primary, false, m0)], &mut clip);
+        assert_eq!(
+            app.doc().unwrap().column_request,
+            Some(ColumnRequest::Unique { count: false })
+        );
+        assert_eq!(selected_cols(app.doc().unwrap()), [0, 2], "메뉴 클릭이 선택을 바꾸지 않는다");
+    }
+
+    /// 끝까지 스크롤하면 마지막 컬럼 뒤에 여백이 있고, 그 경계를 끌면 넓힐 때도
+    /// 줄일 때도 경계가 포인터를 따라온다.
+    #[test]
+    fn last_column_can_be_resized_at_the_far_right() {
+        let line = (0..12).map(|i| format!("c{i}")).collect::<Vec<_>>().join(",");
+        let wide = || {
+            let mut app = App::default();
+            app.add_document(scan_view_doc(&[&line, &line], Encoding::Utf8, SeparatorMode::Char(b',')));
+            (app, egui::Context::default())
+        };
+        let frame = |app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>| {
+            table_end(app, ctx, events)
+        };
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for dx in [120.0_f32, -40.0] {
+            let (mut app, ctx) = wide();
+            frame(&mut app, &ctx, vec![]);
+            assert!(frame(&mut app, &ctx, vec![]) > 800.0, "표가 화면보다 넓어야 한다");
+            let edge = scroll_table_right(&mut app, &ctx);
+            assert!((600.0..=800.0 - TABLE_END_PAD).contains(&edge), "{edge}");
+
+            let y = 100.0;
+            let at = |x: f32| egui::pos2(x, y);
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at(edge))]);
+            frame(&mut app, &ctx, vec![press(at(edge), true)]);
+            // 첫 이동이 6px(egui가 드래그로 보는 최소 거리)을 넘어야 한다.
+            for step in 1..=4 {
+                let x = edge + dx * step as f32 / 4.0;
+                frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at(x))]);
+                // 포인터를 멈추고 있어도 경계가 흘러가지 않아야 한다.
+                for _ in 0..3 {
+                    frame(&mut app, &ctx, vec![]);
+                }
+                let now = frame(&mut app, &ctx, vec![]);
+                assert!((now - x).abs() < 4.0, "dx {dx}: 포인터 {x}, 경계 {now}");
+            }
+            frame(&mut app, &ctx, vec![press(at(edge + dx), false)]);
+            frame(&mut app, &ctx, vec![]);
+            let end = scroll_table_right(&mut app, &ctx);
+            assert!((end - edge).abs() < 2.0, "여백은 폭과 무관하게 같다: {edge} → {end}");
+        }
+    }
+
+    /// 표가 화면에 다 들어오면 여백 때문에 가로 스크롤이 생기지 않는다.
+    #[test]
+    fn narrow_table_does_not_scroll_horizontally() {
+        let mut app = App::default();
+        app.add_document(scan_view_doc(&["a,b", "c,d"], Encoding::Utf8, SeparatorMode::Char(b',')));
+        let ctx = egui::Context::default();
+        table_end(&mut app, &ctx, vec![]);
+        let before = table_end(&mut app, &ctx, vec![]);
+        assert_eq!(scroll_table_right(&mut app, &ctx), before);
+    }
+
+    /// 오른쪽 끝까지 가로 휠을 굴린 뒤 마지막 컬럼 경계의 x를 돌려준다.
+    fn scroll_table_right(app: &mut App, ctx: &egui::Context) -> f32 {
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-5000.0, 0.0),
+            modifiers: egui::Modifiers::NONE,
+        };
+        table_end(app, ctx, vec![egui::Event::PointerMoved(egui::pos2(300.0, 100.0)), wheel]);
+        for _ in 0..60 {
+            table_end(app, ctx, vec![]);
+        }
+        table_end(app, ctx, vec![])
+    }
+
+    /// 표를 한 프레임 그리고 가장 오른쪽 세로선(마지막 컬럼 경계)의 x를 돌려준다.
+    fn table_end(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> f32 {
+        fn walk(s: &egui::Shape, out: &mut f32) {
+            match s {
+                egui::Shape::LineSegment { points: [a, b], .. } if a.x == b.x => *out = out.max(a.x),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let full = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_table(ui, app.doc_mut().unwrap(), b',', 1, 0, &mut String::new(), crate::i18n::Lang::En);
+            });
+        });
+        let mut x = f32::MIN;
+        full.shapes.iter().for_each(|c| walk(&c.shape, &mut x));
+        x
+    }
+
+    /// 표를 한 프레임 그리고 화면의 (글, 자리)를 모은다.
+    fn table_texts(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+    ) -> Vec<(String, egui::Rect)> {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput { screen_rect: Some(screen), events, modifiers, ..Default::default() };
+        let full = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_table(ui, app.doc_mut().unwrap(), b',', 1, 0, &mut String::new(), crate::i18n::Lang::En);
+            });
+        });
+        shape_texts(full)
+    }
+
+    /// `$env:TV_PERF_FILE="...csv"; cargo test --release perf_columns -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_columns() {
+        let Ok(path) = std::env::var("TV_PERF_FILE") else { return };
+        let mut app = App::default();
+        app.open_path(Path::new(&path), &egui::Context::default());
+        app.doc_mut().unwrap().indexer.take().unwrap().join().unwrap();
+        let s = crate::i18n::t(crate::i18n::Lang::Ko);
+        for cols in [vec![0], vec![2], vec![0, 4], vec![3, 4]] {
+            let doc = app.doc_mut().unwrap();
+            doc.selected_col = None;
+            for &c in &cols {
+                click_column(doc, c, true, false);
+            }
+            for req in [ColumnRequest::Extract, ColumnRequest::Unique { count: true }] {
+                let t = std::time::Instant::now();
+                let new = build_column_doc(doc, req, s).unwrap().unwrap();
+                eprintln!(
+                    "{cols:?} {req:?}: {} rows, {} MB, {:?}",
+                    doc_line_count(&new),
+                    new.source.len() >> 20,
+                    t.elapsed()
+                );
             }
         }
     }

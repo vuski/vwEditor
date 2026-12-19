@@ -43,6 +43,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod app;
+mod columns;
 mod convert;
 mod edit;
 mod filter;

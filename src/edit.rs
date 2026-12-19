@@ -1,3 +1,4 @@
+use crate::indexer::newline_pattern;
 use crate::parse::{decode_line, Encoding};
 use crate::source::Source;
 use crate::parse::{join_fields, split_fields};
@@ -22,45 +23,51 @@ pub struct EditBuffer {
 /// mmap 바이트를 개행(`\n`)으로 분할하고 각 줄을 `enc`로 디코딩해 EditBuffer를 만든다.
 /// - `\r\n`이 하나라도 있으면 newline=CrLf, 아니면 Lf.
 /// - 각 줄에서 뒤쪽 `\r`/`\n`을 제거한다.
-/// - 마지막 바이트가 개행이면 그 뒤에 빈 줄을 추가하지 않는다(파일 끝 개행은 종결자).
+/// - 마지막 글자가 개행이면 그 뒤에 빈 줄을 추가하지 않는다(파일 끝 개행은 종결자).
 /// - 빈 파일이면 `lines = [""]`(빈 한 줄).
+///
+/// UTF-16은 개행이 2바이트이고 **2바이트 경계에 맞아야** 개행이다. 0x0A 바이트는
+/// 다른 글자(U+010A 등)에도 들어 있고, 두 글자에 걸쳐 개행과 같은 바이트열이
+/// 생기기도 한다.
 pub fn load_edit_buffer(source: &Source, enc: Encoding) -> EditBuffer {
     let bytes = source.as_bytes();
-    if bytes.is_empty() {
-        return EditBuffer {
-            lines: vec![String::new()],
-            dirty: false,
-            newline: Newline::Lf,
-            undo: UndoStack::new(UNDO_LIMIT),
-        };
-    }
+    let lf = newline_pattern(enc);
+    let unit = lf.len();
+    // 개행 패턴 안에서 0x0A의 위치(UTF-16BE만 1).
+    let lf_off = lf.iter().position(|&b| b == b'\n').unwrap_or(0);
+    // 줄 내용의 끝이 `\r`이면 그만큼 줄인다.
+    let trim_cr = |start: usize, end: usize| {
+        let cr = end >= start + unit
+            && bytes[end - unit..end]
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i == lf_off { b'\r' } else { 0 });
+        if cr { end - unit } else { end }
+    };
     let mut newline = Newline::Lf;
     let mut lines = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(pos) = memchr::memchr(b'\n', &bytes[i..]) {
-            let nl = i + pos; // '\n' 위치
-            let mut end = nl;
-            if end > start && bytes[end - 1] == b'\r' {
-                end -= 1;
-                newline = Newline::CrLf;
-            }
-            lines.push(decode_line(&bytes[start..end], enc));
-            start = nl + 1;
-            i = nl + 1;
-        } else {
-            break;
+    let mut push = |start: usize, end: usize| {
+        let trimmed = trim_cr(start, end);
+        if trimmed != end {
+            newline = Newline::CrLf;
         }
+        lines.push(decode_line(&bytes[start..trimmed], enc));
+    };
+    for pos in memchr::memchr_iter(b'\n', bytes) {
+        if unit > 1 {
+            let aligned = pos % unit == lf_off;
+            if !aligned || bytes.get(pos - lf_off..pos - lf_off + unit) != Some(lf) {
+                continue;
+            }
+        }
+        let nl = pos - lf_off;
+        push(start, nl);
+        start = nl + unit;
     }
     // 마지막 개행 뒤에 내용이 남아 있으면(파일 끝 개행 없음) 그 줄도 추가.
     if start < bytes.len() {
-        let mut end = bytes.len();
-        if end > start && bytes[end - 1] == b'\r' {
-            end -= 1;
-            newline = Newline::CrLf;
-        }
-        lines.push(decode_line(&bytes[start..end], enc));
+        push(start, bytes.len());
     }
     if lines.is_empty() {
         lines.push(String::new());
@@ -755,6 +762,53 @@ mod tests {
         let src = crate::source::Source::from_bytes(vec![0xB0, 0xA1, 0xB3, 0xAA, b'\n']);
         let buf = load_edit_buffer(&src, Encoding::Cp949);
         assert_eq!(buf.lines, vec!["가나"]);
+    }
+
+    /// UTF-16은 개행이 2바이트다. 1바이트 `\n`으로 나누면 다음 줄부터 바이트가
+    /// 하나씩 밀려 글자가 전부 깨진다.
+    #[test]
+    fn load_utf16_splits_on_two_byte_newlines() {
+        for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            for bom in ["", "\u{FEFF}"] {
+                for (nl, style) in [("\n", Newline::Lf), ("\r\n", Newline::CrLf)] {
+                    for tail in ["", nl] {
+                        let text = format!("{bom}a,서울{nl}{nl}😀,b{nl}끝{tail}");
+                        let src = crate::source::Source::from_bytes(crate::save::encode_bytes(&text, enc));
+                        let buf = load_edit_buffer(&src, enc);
+                        assert_eq!(buf.lines, v(&["a,서울", "", "😀,b", "끝"]), "{enc:?} {text:?}");
+                        assert_eq!(buf.newline, style, "{enc:?} {text:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 개행이 아닌 글자에 0x0A/0x0D 바이트가 들어 있어도 나누거나 자르지 않는다.
+    /// - U+0A05·U+0D05·U+010A·U+AC0D: 한쪽 바이트만 0x0A/0x0D다.
+    /// - "ਅ가"(LE `05 0A 00 AC`)와 "가ਅ"(BE `AC 00 0A 05`): 글자 경계에 걸쳐
+    ///   개행과 같은 바이트열이 생긴다.
+    #[test]
+    fn load_utf16_ignores_newline_bytes_inside_characters() {
+        let lines = ["ਅ가", "가ਅ", "Ċ", "x\u{0D05}", "각\u{AC0D}", "\u{0A0D}\u{0D0A}"];
+        for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            for (nl, style) in [("\n", Newline::Lf), ("\r\n", Newline::CrLf)] {
+                let bytes = crate::save::encode_bytes(&lines.join(nl), enc);
+                let buf = load_edit_buffer(&crate::source::Source::from_bytes(bytes), enc);
+                assert_eq!(buf.lines, v(&lines), "{enc:?}");
+                assert_eq!(buf.newline, style, "{enc:?}");
+            }
+        }
+    }
+
+    /// 홀수 바이트로 잘린 파일도 패닉하지 않고 앞 줄들은 온전하다.
+    #[test]
+    fn load_utf16_with_an_odd_trailing_byte() {
+        for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            let mut bytes = crate::save::encode_bytes("가\n나", enc);
+            bytes.push(0x0A);
+            let buf = load_edit_buffer(&crate::source::Source::from_bytes(bytes), enc);
+            assert_eq!(buf.lines, v(&["가", "나\u{FFFD}"]), "{enc:?}");
+        }
     }
 
     fn v(strs: &[&str]) -> Vec<String> {

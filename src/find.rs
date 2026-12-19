@@ -29,7 +29,8 @@ pub struct FindOptions {
     pub match_case: bool,
     /// 매치 범위(부분/단어/셀).
     pub scope: MatchScope,
-    /// 이 컬럼(0부터)에서만 찾는다. None이면 행 전체.
+    /// 이 컬럼들(0부터, **오름차순**)에서만 찾는다. None이면 행 전체. 순서가 곧
+    /// 결과의 위치 순서라, 치환이 앞에서 뒤로 조립하려면 오름차순이어야 한다.
     ///
     /// 구분자가 있을 때(표 모드)만 뜻이 있다. `delim == None`으로 부르는 곳
     /// (텍스트 모드, 이미 쪼갠 셀을 그리는 렌더)에서는 무시한다.
@@ -37,12 +38,12 @@ pub struct FindOptions {
     /// 찾기·모두 찾기·바꾸기·추출이 전부 `FindOptions` 하나를 들고 다니고
     /// `Highlight`도 이것을 통째로 얼리므로, 여기 두면 어느 경로도 컬럼 한정을
     /// 빠뜨릴 수 없다.
-    pub col: Option<usize>,
+    pub cols: Option<Vec<usize>>,
 }
 
 impl Default for FindOptions {
     fn default() -> Self {
-        FindOptions { match_case: false, scope: MatchScope::Partial, col: None }
+        FindOptions { match_case: false, scope: MatchScope::Partial, cols: None }
     }
 }
 
@@ -377,8 +378,8 @@ pub fn find_in_line_scoped(
     if needle.is_empty() {
         return Vec::new();
     }
-    if let (Some(col), Some(d)) = (opts.col, delim) {
-        return find_in_column(hay, needle, opts, d, col);
+    if let (Some(cols), Some(d)) = (&opts.cols, delim) {
+        return cols.iter().flat_map(|&c| find_in_column(hay, needle, opts, d, c)).collect();
     }
     if opts.scope != MatchScope::WholeCell {
         return find_in_line(hay, needle, opts);
@@ -420,7 +421,7 @@ pub fn find_in_line_scoped(
     }
 }
 
-/// 한 행의 `col`번째 셀에서만 찾는다(`FindOptions::col`). 반환값은 다른 찾기와
+/// 한 행의 `col`번째 셀에서만 찾는다(`FindOptions::cols`). 반환값은 다른 찾기와
 /// 같이 **원본 행** 기준 (char 시작, char 길이)다. 그 컬럼이 없는 행은 매치 없음.
 ///
 /// 셀 하나만 보므로 나머지 필드는 할당도 비교도 하지 않는다.
@@ -484,7 +485,7 @@ fn inside_quotes(raw: &[u8]) -> &[u8] {
 
 /// 셀 원문 → 화면 표시값. `split_fields`가 그 셀에 주는 값과 같되, 흔한 두 경우
 /// (따옴표 없음 / 단순히 감싸기만 함)는 할당 없이 빌린다.
-fn cell_display(raw: &str, delim: u8) -> std::borrow::Cow<'_, str> {
+pub(crate) fn cell_display(raw: &str, delim: u8) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     if !raw.starts_with('"') {
         return Cow::Borrowed(raw);
@@ -510,7 +511,7 @@ pub(crate) struct ColumnMatcher<'a> {
     needle: &'a str,
     opts: &'a FindOptions,
     delim: u8,
-    col: usize,
+    cols: &'a [usize],
     enc: crate::parse::Encoding,
     /// 문서 인코딩으로 옮긴 needle. 대소문자 무시면 ASCII 소문자로 접어 둔다.
     bytes: Vec<u8>,
@@ -528,7 +529,7 @@ impl<'a> ColumnMatcher<'a> {
         enc: crate::parse::Encoding,
     ) -> Option<Self> {
         use crate::parse::Encoding;
-        let col = opts.col?;
+        let cols = opts.cols.as_deref()?;
         let bytes = match enc {
             Encoding::Utf8 => needle.as_bytes().to_vec(),
             // CP949 둘째 바이트는 ASCII 글자와 겹친다. 구분자가 글자면 셀 경계부터
@@ -556,7 +557,7 @@ impl<'a> ColumnMatcher<'a> {
             needle,
             opts,
             delim,
-            col,
+            cols,
             enc,
             finder: memchr::memmem::Finder::new(&bytes).into_owned(),
             exact: needle_is_bytefold_exact(needle, opts.match_case),
@@ -565,7 +566,11 @@ impl<'a> ColumnMatcher<'a> {
     }
 
     pub(crate) fn matches_row(&self, line: &[u8]) -> bool {
-        let Some(raw) = crate::parse::field_slice(line, self.delim, self.col) else {
+        self.cols.iter().any(|&c| self.matches_cell(line, c))
+    }
+
+    fn matches_cell(&self, line: &[u8], col: usize) -> bool {
+        let Some(raw) = crate::parse::field_slice(line, self.delim, col) else {
             return false;
         };
         let inner = inside_quotes(raw);
@@ -1057,7 +1062,7 @@ pub fn replace_all(
     // 컬럼 한정이면 쓰지 않는다 — `replace_cells_bytes`는 **모든** 셀을 바꾼다.
     // (그때는 `replace_in_line`이 셀 하나만 보므로 할당 병목도 없다.)
     let cell_delim = match (opts.scope, delim) {
-        (MatchScope::WholeCell, Some(d)) if opts.col.is_none() => Some(d),
+        (MatchScope::WholeCell, Some(d)) if opts.cols.is_none() => Some(d),
         _ => None,
     };
     // 따옴표 함정은 Whole cell(표시값 비교)에만 있다 — 위 주석 참조.
@@ -1174,7 +1179,7 @@ mod tests {
     /// `whole_word: true`는 `WholeWord`, `false`는 `Partial`로 이관(의미 불변).
     fn opts(match_case: bool, whole_word: bool) -> FindOptions {
         let scope = if whole_word { MatchScope::WholeWord } else { MatchScope::Partial };
-        FindOptions { match_case, scope, col: None }
+        FindOptions { match_case, scope, cols: None }
     }
 
     fn lines(strs: &[&str]) -> Vec<String> {
@@ -1594,7 +1599,7 @@ mod tests {
 
     /// WholeCell 옵션을 만드는 헬퍼.
     fn cell_opts(match_case: bool) -> FindOptions {
-        FindOptions { match_case, scope: MatchScope::WholeCell, col: None }
+        FindOptions { match_case, scope: MatchScope::WholeCell, cols: None }
     }
 
     #[test]
@@ -1667,7 +1672,7 @@ mod tests {
         // Partial/WholeWord은 delim과 무관하게 find_in_line과 완전히 같다.
         let hay = "abc abc x";
         for sc in [MatchScope::Partial, MatchScope::WholeWord] {
-            let o = FindOptions { match_case: true, scope: sc, col: None };
+            let o = FindOptions { match_case: true, scope: sc, cols: None };
             assert_eq!(
                 find_in_line_scoped(hay, "abc", &o, Some(b',')),
                 find_in_line(hay, "abc", &o),
@@ -1907,7 +1912,7 @@ mod tests {
                 for match_case in [true, false] {
                     for scope in [MatchScope::WholeCell, MatchScope::Partial, MatchScope::WholeWord]
                     {
-                        let o = FindOptions { match_case, scope, col: None };
+                        let o = FindOptions { match_case, scope, cols: None };
                         assert_same_as_reference(&batch, needle, rep, &o, Some(b','));
                         // 텍스트 모드(delim=None)도 같은 코퍼스로 — Whole cell이
                         // "행 전체 일치"로 해석되는 가지를 덮는다.
@@ -1928,7 +1933,7 @@ mod tests {
         for needle in ["-", "한", "x", "한x", "\t", "\""] {
             for rep in ["한국어", "", "-", "\t"] {
                 for match_case in [true, false] {
-                    let o = FindOptions { match_case, scope: MatchScope::WholeCell, col: None };
+                    let o = FindOptions { match_case, scope: MatchScope::WholeCell, cols: None };
                     assert_same_as_reference(&corpus, needle, rep, &o, Some(b'\t'));
                 }
             }
@@ -1950,7 +1955,7 @@ mod tests {
             for rep in ["Z", "", "é"] {
                 for match_case in [true, false] {
                     for scope in [MatchScope::WholeCell, MatchScope::Partial] {
-                        let o = FindOptions { match_case, scope, col: None };
+                        let o = FindOptions { match_case, scope, cols: None };
                         assert_same_as_reference(&corpus, needle, rep, &o, Some(b','));
                     }
                 }
@@ -2133,7 +2138,7 @@ mod tests {
     fn replace_all_kelvin_sign_matches_reference() {
         let v = lines(&["\u{212A}", "\u{212A},x", "k,\u{212A}", "K"]);
         for scope in [MatchScope::WholeCell, MatchScope::Partial, MatchScope::WholeWord] {
-            let o = FindOptions { match_case: false, scope, col: None };
+            let o = FindOptions { match_case: false, scope, cols: None };
             assert_same_as_reference(&v, "k", "Z", &o, Some(b','));
             assert_same_as_reference(&v, "K", "Z", &o, Some(b','));
             assert_same_as_reference(&v, "k", "Z", &o, None);
@@ -2225,7 +2230,7 @@ mod tests {
                 for match_case in [true, false] {
                     for scope in [MatchScope::WholeCell, MatchScope::Partial, MatchScope::WholeWord]
                     {
-                        let o = FindOptions { match_case, scope, col: None };
+                        let o = FindOptions { match_case, scope, cols: None };
                         assert_same_as_reference(&corpus, needle, rep, &o, Some(b','));
                     }
                 }
@@ -2233,10 +2238,10 @@ mod tests {
         }
     }
 
-    // ---- 컬럼 한정(`FindOptions::col`) ----
+    // ---- 컬럼 한정(`FindOptions::cols`) ----
 
     fn col_opts(match_case: bool, scope: MatchScope, col: usize) -> FindOptions {
-        FindOptions { match_case, scope, col: Some(col) }
+        FindOptions { match_case, scope, cols: Some(vec![col]) }
     }
 
     const SCOPES: [MatchScope; 3] =
@@ -2279,14 +2284,17 @@ mod tests {
         for hay in all_strings(&['a', 'A', '"', ',', 'b'], 5) {
             for needle in ["a", "aa", "\"", "a,b", "a\"b", "ab"] {
                 for match_case in [true, false] {
-                    let mut o = FindOptions { match_case, scope: MatchScope::WholeCell, col: None };
+                    let mut o = FindOptions { match_case, scope: MatchScope::WholeCell, cols: None };
                     let want = find_in_line_scoped(&hay, needle, &o, Some(b','));
                     let mut got = Vec::new();
                     for c in 0..6 {
-                        o.col = Some(c);
+                        o.cols = Some(vec![c]);
                         got.extend(find_in_line_scoped(&hay, needle, &o, Some(b',')));
                     }
                     assert_eq!(got, want, "hay={hay:?} needle={needle:?} mc={match_case}");
+                    // 여러 컬럼을 한 번에 지정해도 같다.
+                    o.cols = Some((0..6).collect());
+                    assert_eq!(find_in_line_scoped(&hay, needle, &o, Some(b',')), want);
                 }
             }
         }
@@ -2381,7 +2389,7 @@ mod tests {
         assert!(!new("a", b'A', Encoding::Cp949), "둘째 바이트와 겹치는 구분자");
         assert!(!new("\u{FFFD}", b',', Encoding::Utf8), "깨진 바이트의 대체 문자");
         assert!(!new("a", 0xEA, Encoding::Utf8), "비ASCII 구분자");
-        let none = FindOptions { col: None, ..o.clone() };
+        let none = FindOptions { cols: None, ..o.clone() };
         assert!(ColumnMatcher::new("a", &none, b',', Encoding::Utf8).is_none());
     }
 

@@ -2,6 +2,7 @@ use crate::index::LineIndex;
 use crate::parse::{self, Encoding};
 use crate::source::Source;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,13 +29,12 @@ pub struct SortSpec {
     pub ci: bool,
 }
 
-/// 다중 정렬 최대 기준 수. 키를 고정 배열 `[u64; MAX_KEYS]`로 담아 캐시 친화적
-/// 정수 비교를 한다. 4개면 대부분의 실사용을 커버한다.
+/// 다중 정렬 최대 기준 수(UI 상한). 4개면 대부분의 실사용을 커버한다.
 pub const MAX_KEYS: usize = 4;
 
 /// 문자 키에 인라인으로 담는 접두부 바이트 수. 앞 8바이트를 u64 하나로 pack해
-/// 정수 비교 한 번으로 대소를 가른다. 8바이트가 완전히 같은 경우에만(그리고
-/// 필드가 8바이트를 넘을 때만) 원본 바이트로 tie-break 한다.
+/// 정수 비교 한 번으로 대소를 가른다. 8바이트가 완전히 같은 행들만 다음
+/// 8바이트로 다시 비교한다(`sort_ties`).
 ///
 /// u128(16B) 대신 u64(8B)를 쓰는 이유: 정렬 배열 크기가 절반이 되어(수억 행
 /// 규모에서 GB 단위 차이) 캐시 효율이 크게 올라 정렬 자체가 빨라진다. 8바이트
@@ -297,25 +297,281 @@ pub fn spawn_multi_sort(
     }
 }
 
-/// 선택 컬럼 값을 추출해 정렬하고, **데이터 행 번호의 permutation**을 반환한다.
-/// 반환된 `Vec<u32>`의 i번째 원소는 "정렬 순서 i번째로 보여줄 원본 데이터 행의
-/// 절대 논리 행번호"다.
+/// 정렬 중인 한 행: (지금 비교 중인 구간의 키, 논리 행번호).
+type Entry = (Key, u32);
+
+/// 순차 처리 단위. 큰 청크를 순서대로 훑어 mmap prefetch를 살린다.
+const CHUNK: usize = 64 * 1024;
+
+/// 키가 같은 행이 이보다 적으면 셀을 한꺼번에 꺼내 통째로 비교한다. 많으면
+/// 8바이트씩 키를 다시 만든다(셀을 전부 들고 있지 않아 메모리가 늘지 않는다).
+const SMALL_RUN: usize = 4096;
+
+/// 모든 정렬 경로(단일/다중, 전체/필터 결과, 파일/편집 버퍼)의 공통 본체.
+/// `row_at(0..n)`이 주는 논리 행번호를 `specs` 순서로 정렬해 돌려준다.
+///
+/// 비교 대상은 **셀 값 전체**다(`cell`이 주는 화면 표시값). 앞 8바이트만으로
+/// 끝내면 긴 주소처럼 앞부분이 같은 값들이 뒤섞인다.
+///
+/// # 순서
+/// - 값이 완전히 같으면 다음 기준으로, 끝까지 같으면 원본 행 순서로.
+/// - 숫자 기준에서 비수치/빈값은 방향과 무관하게 맨 뒤.
 ///
 /// # 성능
-/// 행마다 String/Vec 할당을 하지 않는다. mmap raw 바이트에서 `field_slice`로
-/// 해당 컬럼 슬라이스만 잡아 **고정 크기 u128 키를 한 번만** 만들고,
-/// `par_sort_unstable_by_key`로 순수 정수 비교 정렬한다.
+/// 셀을 들고 있지 않고 행당 (8바이트 키, 행번호)만 정렬한다. 키가 같은 묶음만
+/// 다음 8바이트(또는 다음 기준)로 키를 새로 만들어 다시 정렬하므로, 셀을 다시
+/// 읽는 횟수가 비교 횟수가 아니라 행 수에 비례한다.
 ///
-/// - `data_start`: 데이터 시작 논리 행번호(has_header면 1, 아니면 0).
-/// - 헤더 행(있으면 0행)은 정렬 대상에서 제외되며 permutation에 포함되지 않는다.
-/// - 비수치(숫자 정렬)/빈값/컬럼 없는 행은 방향과 무관하게 맨 뒤로 간다.
-/// - 안정성: 키가 같으면 원본 행번호 순서를 유지(tie-break).
-/// - `progress`: 키 추출 진행을 알리는 콜백(처리한 행 수 누적). None이면 무시.
-///   **`false`를 돌려주면 취소다** — 남은 청크는 건너뛰고 정렬도 하지 않은 채
-///   빈 permutation을 돌려준다. 호출측(`SortJob`)이 버려진 작업을 이 통로로
-///   멈춘다(`SortJob::drop` 참조). 콜백을 취소 채널로 겸하는 이유: 별도
-///   `cancel` 인자를 추가하면 테스트 수십 곳의 호출을 다 고쳐야 하는데,
-///   그 호출들은 전부 `None`이라 이 방식이면 손댈 곳이 없다.
+/// `progress`가 `false`를 돌려주면 취소로 보고 빈 결과를 준다.
+fn sort_rows<'a, C>(
+    n: usize,
+    row_at: impl Fn(usize) -> u32 + Sync,
+    specs: &[SortSpec],
+    cell: C,
+    progress: Option<&(dyn Fn(usize) -> bool + Sync)>,
+) -> Vec<u32>
+where
+    C: Fn(u32, usize) -> Cow<'a, [u8]> + Sync,
+{
+    let Some(&first) = specs.first() else { return Vec::new() };
+    let mut keyed: Vec<Entry> = vec![(0, 0); n];
+    let cancelled = AtomicBool::new(false);
+    keyed.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, chunk)| {
+        // 취소는 청크 경계에서만 확인한다(행마다 원자값을 읽지 않는다).
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        for (j, slot) in chunk.iter_mut().enumerate() {
+            let row = row_at(ci * CHUNK + j);
+            *slot = (key_at(&cell(row, first.col), first, 0), row);
+        }
+        if progress.is_some_and(|p| !p(chunk.len())) {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    });
+    if cancelled.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    keyed.par_sort_unstable();
+    sort_ties(&mut keyed, specs, 0, 0, &cell);
+    keyed.into_iter().map(|(_, row)| row).collect()
+}
+
+/// `specs[si]`의 `depth`바이트 구간 키로 이미 정렬된 `run`에서, 키가 같은
+/// 묶음마다 그다음 구간으로 마저 정렬한다.
+fn sort_ties<'a, C>(run: &mut [Entry], specs: &[SortSpec], si: usize, depth: usize, cell: &C)
+where
+    C: Fn(u32, usize) -> Cow<'a, [u8]> + Sync,
+{
+    let big = run.len() > SMALL_RUN;
+    let ties = run
+        .chunk_by_mut(|a, b| a.0 == b.0)
+        .filter(|g| g.len() > 1 && next_step(g[0].0, specs, si, depth).0 < specs.len());
+    let each = |g: &mut [Entry]| {
+        let (si, depth) = next_step(g[0].0, specs, si, depth);
+        sort_run(g, specs, si, depth, cell);
+    };
+    if big {
+        ties.collect::<Vec<_>>().into_par_iter().for_each(each);
+    } else {
+        ties.for_each(each);
+    }
+}
+
+/// 앞선 기준·구간이 모두 같은 `run`(행번호 오름차순)을 `specs[si]`의
+/// `depth`바이트 뒤부터 정렬한다.
+fn sort_run<'a, C>(
+    run: &mut [Entry],
+    specs: &[SortSpec],
+    mut si: usize,
+    mut depth: usize,
+    cell: &C,
+) where
+    C: Fn(u32, usize) -> Cow<'a, [u8]> + Sync,
+{
+    while let Some(&spec) = specs.get(si) {
+        if spec.kind == SortKind::Text && run.len() <= SMALL_RUN {
+            return sort_small_text_run(run, specs, si, depth, cell);
+        }
+        if spec.kind == SortKind::Text {
+            // 같은 값이 반복되는 컬럼·긴 공통 접두사를 8바이트씩 나아가며 매번
+            // 다시 읽지 않도록 한 번에 건너뛴다.
+            match common_prefix(run, spec, depth, cell) {
+                Some(d) => depth = d,
+                None => {
+                    (si, depth) = (si + 1, 0);
+                    continue;
+                }
+            }
+        }
+        let rekey = |e: &mut Entry| e.0 = key_at(&cell(e.1, spec.col), spec, depth);
+        if run.len() > SMALL_RUN {
+            run.par_iter_mut().with_min_len(1024).for_each(rekey);
+        } else {
+            run.iter_mut().for_each(rekey);
+        }
+        let key = run[0].0;
+        if run.iter().any(|e| e.0 != key) {
+            if run.len() > SMALL_RUN {
+                run.par_sort_unstable();
+            } else {
+                run.sort_unstable();
+            }
+            return sort_ties(run, specs, si, depth, cell);
+        }
+        // 전부 같으면 재귀 없이 다음 구간·기준으로.
+        (si, depth) = next_step(key, specs, si, depth);
+    }
+}
+
+/// `run`의 모든 값이 공유하는 접두사의 길이(`depth`까지는 이미 같다).
+/// 값이 전부 똑같으면 `None`.
+fn common_prefix<'a, C>(run: &[Entry], spec: SortSpec, depth: usize, cell: &C) -> Option<usize>
+where
+    C: Fn(u32, usize) -> Cow<'a, [u8]> + Sync,
+{
+    let first = cell(run[0].1, spec.col);
+    let (len, same) = run
+        .par_iter()
+        .with_min_len(1024)
+        .map(|e| {
+            let v = cell(e.1, spec.col);
+            if v == first {
+                return (first.len(), true);
+            }
+            let from = depth.min(v.len()).min(first.len());
+            let shared = v[from..]
+                .iter()
+                .zip(&first[from..])
+                .take_while(|(a, b)| a == b || (spec.ci && a.eq_ignore_ascii_case(b)))
+                .count();
+            let len = from + shared;
+            (len, len == v.len() && len == first.len())
+        })
+        .reduce(|| (usize::MAX, true), |a, b| (a.0.min(b.0), a.1 && b.1));
+    (!same).then_some(len.max(depth))
+}
+
+/// 작은 묶음: 셀을 한 번씩만 꺼내 두고 남은 부분을 통째로 비교한다.
+fn sort_small_text_run<'a, C>(
+    run: &mut [Entry],
+    specs: &[SortSpec],
+    si: usize,
+    depth: usize,
+    cell: &C,
+) where
+    C: Fn(u32, usize) -> Cow<'a, [u8]> + Sync,
+{
+    let spec = specs[si];
+    let mut cells: Vec<(Cow<'a, [u8]>, u32)> =
+        run.iter().map(|e| (cell(e.1, spec.col), e.1)).collect();
+    let cmp = |a: &[u8], b: &[u8]| {
+        let (a, b) = (a.get(depth..).unwrap_or(b""), b.get(depth..).unwrap_or(b""));
+        let ord = if spec.ci {
+            let lower = u8::to_ascii_lowercase;
+            a.iter().map(lower).cmp(b.iter().map(lower))
+        } else {
+            a.cmp(b)
+        };
+        if spec.dir == SortDir::Desc { ord.reverse() } else { ord }
+    };
+    cells.sort_unstable_by(|a, b| cmp(&a.0, &b.0).then(a.1.cmp(&b.1)));
+    for (e, c) in run.iter_mut().zip(&cells) {
+        e.1 = c.1;
+    }
+    if si + 1 == specs.len() {
+        return;
+    }
+    let mut at = 0;
+    for same in cells.chunk_by(|a, b| cmp(&a.0, &b.0).is_eq()) {
+        if same.len() > 1 {
+            sort_run(&mut run[at..at + same.len()], specs, si + 1, 0, cell);
+        }
+        at += same.len();
+    }
+}
+
+/// `specs[si]`의 `depth` 구간 키가 `key`로 같은 행들이 다음에 볼 (기준, 위치).
+/// 문자 키의 마지막 바이트가 0이면 값이 이 구간에서 끝난 것이라 다음 기준으로 간다.
+fn next_step(key: Key, specs: &[SortSpec], si: usize, depth: usize) -> (usize, usize) {
+    let spec = specs[si];
+    let raw = if spec.dir == SortDir::Desc { !key } else { key };
+    if spec.kind == SortKind::Text && raw & 0xFF != 0 {
+        (si, depth + PREFIX_LEN)
+    } else {
+        (si + 1, 0)
+    }
+}
+
+/// 셀 값 → 방향을 반영한 정수 키. 문자는 `depth`바이트부터 8바이트를 담는다.
+/// 내림차순은 비트 반전이되, 비수치(`NUM_INVALID`)는 반전하지 않아 맨 뒤에 남는다.
+fn key_at(value: &[u8], spec: SortSpec, depth: usize) -> Key {
+    let raw = match spec.kind {
+        SortKind::Text => text_key(value.get(depth..).unwrap_or(b""), spec.ci),
+        SortKind::Number => match number_key(value) {
+            NUM_INVALID => return NUM_INVALID,
+            k => k,
+        },
+    };
+    if spec.dir == SortDir::Desc { !raw } else { raw }
+}
+
+/// 셀 원문 바이트 → 화면 표시값 바이트(감싼 따옴표를 벗긴다). 따옴표를 남기면
+/// 쉼표가 든 값만 `"`로 시작해 따로 묶이고, 숫자는 파싱되지 않는다.
+fn display_bytes(raw: &[u8], enc: Encoding, delim: u8) -> Cow<'_, [u8]> {
+    match raw {
+        [b'"', inner @ .., b'"'] if memchr::memchr(b'"', inner).is_none() => Cow::Borrowed(inner),
+        [b'"', ..] => {
+            let text = parse::decode_line(raw, enc);
+            let shown = crate::find::cell_display(&text, delim);
+            Cow::Owned(crate::save::encode_bytes(&shown, enc))
+        }
+        _ => Cow::Borrowed(raw),
+    }
+}
+
+/// 파일(mmap)에서 한 셀의 표시값 바이트를 꺼낸다. 없는 행·컬럼은 빈 값이다.
+/// offsets 슬라이스를 직접 받아 RwLock을 잡지 않는다.
+fn file_cell<'a>(
+    bytes: &'a [u8],
+    offsets: &[u64],
+    total_bytes: u64,
+    enc: Encoding,
+    delim: u8,
+    row: u32,
+    col: usize,
+) -> Cow<'a, [u8]> {
+    let Some((s, e)) = LineIndex::range_in(offsets, total_bytes, row as usize) else {
+        return Cow::Borrowed(b"");
+    };
+    let raw = &bytes[s as usize..e as usize];
+    match enc {
+        Encoding::Utf8 | Encoding::Cp949 => {
+            match parse::field_slice(trim_newline(raw), delim, col) {
+                Some(field) => display_bytes(field, enc, delim),
+                None => Cow::Borrowed(b""),
+            }
+        }
+        // field_slice는 단일 바이트 구분자 전용이라 디코딩해서 나눈다.
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let text = parse::decode_line(raw, enc);
+            let fields = parse::split_fields(text.trim_end_matches(['\r', '\n']), delim);
+            Cow::Owned(fields.into_iter().nth(col).unwrap_or_default().into_bytes())
+        }
+    }
+}
+
+/// 편집 버퍼에서 한 셀의 표시값 바이트를 꺼낸다(`file_cell`의 인메모리 버전).
+fn line_cell(lines: &[String], delim: u8, row: u32, col: usize) -> Cow<'_, [u8]> {
+    match parse::field_slice(lines[row as usize].as_bytes(), delim, col) {
+        Some(field) => display_bytes(field, Encoding::Utf8, delim),
+        None => Cow::Borrowed(b""),
+    }
+}
+
+/// 컬럼 하나로 정렬해 **데이터 행 번호의 permutation**을 반환한다. i번째 원소는
+/// "정렬 순서 i번째로 보여줄 원본 데이터 행의 절대 논리 행번호"다.
+/// 헤더 행(`data_start` 앞)은 포함되지 않는다. 순서·취소 규칙은 `sort_rows`.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_and_sort(
     source: &Arc<Source>,
@@ -329,172 +585,12 @@ pub fn extract_and_sort(
     ci: bool,
     progress: Option<&(dyn Fn(usize) -> bool + Sync)>,
 ) -> Vec<u32> {
-    let total = index.line_count();
-    if total <= data_start {
-        return Vec::new();
-    }
-    let data_rows = total - data_start;
-
-    // offset 배열을 한 번만 snapshot(락 없는 Arc 뷰). 이후 워커들은 이 슬라이스를
-    // 직접 인덱싱해 RwLock을 행마다 잡지 않는다(3억 행 규모에서 락이 병목).
-    let (offsets, total_bytes) = index.snapshot();
-    let offsets: &[u64] = &offsets;
-    let bytes = source.as_bytes();
-
-    // 각 데이터 행에서 선택 컬럼의 고정 크기 정수 키를 추출.
-    // 키 쌍은 (key, truncated, row): truncated=true면 필드가 PREFIX_LEN(8B)을
-    // 넘어 키에 다 안 담겼다는 뜻이라, 키 동률 시 원본 tie-break가 필요하다.
-    // 8B 이하면 키 동률 = 완전 동일이므로 tie-break를 건너뛴다.
-    //
-    // 결과 배열을 미리 할당하고 큰 청크로 나눠(par_chunks_mut) 각 워커가 자기
-    // 청크를 **순차** 순회하게 한다 → mmap 순차 접근(prefetch 친화적)으로
-    // 랜덤 접근 대비 캐시 효율이 크게 오른다.
-    let mut keyed: Vec<(Key, bool, u32)> = vec![(0, false, 0); data_rows];
-    const CHUNK: usize = 64 * 1024; // 워커당 순차 처리 단위
-    // 취소는 청크 경계에서만 확인한다 — 행마다 원자값을 읽으면 hot loop에
-    // 부담이고, 청크(64K행)는 어차피 수십 ms면 지나간다.
-    let cancelled = AtomicBool::new(false);
-    keyed
-        .par_chunks_mut(CHUNK)
-        .enumerate()
-        .for_each(|(chunk_idx, chunk)| {
-            if cancelled.load(Ordering::Relaxed) {
-                return;
-            }
-            let base = chunk_idx * CHUNK;
-            for (j, slot) in chunk.iter_mut().enumerate() {
-                let i = base + j;
-                let logical = data_start + i;
-                let (key, truncated) =
-                    extract_key_fast(bytes, offsets, total_bytes, enc, delim, col, kind, ci, logical);
-                *slot = (key, truncated, logical as u32);
-            }
-            // 청크 하나 끝날 때마다 처리 행 수 보고(콜백 빈도 낮춤).
-            if let Some(p) = progress {
-                if !p(chunk.len()) {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
-            }
-        });
-    if cancelled.load(Ordering::Relaxed) {
-        return Vec::new();
-    }
-
-    // 정수 키 비교로 정렬. 키가 같을 때:
-    // - 문자 정렬 & 양쪽 모두 truncated: 앞 8바이트(PREFIX_LEN)만 같을 뿐 뒤가 다를 수
-    //   있으므로 원본 전체로 tie-break. 한쪽이라도 안 잘렸으면 키가 전체를
-    //   담았으므로 tie-break 불필요.
-    // - 그 외: 행번호로 안정화.
-    keyed.par_sort_unstable_by(|a, b| {
-        match a.0.cmp(&b.0) {
-            std::cmp::Ordering::Equal => {
-                if kind == SortKind::Text && a.1 && b.1 {
-                    // 앞 8바이트만 같음(양쪽 truncated) → 원본 전체로 tie-break.
-                    // 락 없는 offsets 슬라이스 + mmap 바이트로 직접 비교.
-                    let mut fa = full_field_fast(bytes, offsets, total_bytes, enc, delim, col, a.2 as usize)
-                        .unwrap_or_default();
-                    let mut fb = full_field_fast(bytes, offsets, total_bytes, enc, delim, col, b.2 as usize)
-                        .unwrap_or_default();
-                    // ci면 tie-break 비교도 소문자로 접어야 앞 키와 정책이 일관된다.
-                    if ci {
-                        fa.make_ascii_lowercase();
-                        fb.make_ascii_lowercase();
-                    }
-                    fa.cmp(&fb).then_with(|| a.2.cmp(&b.2))
-                } else {
-                    a.2.cmp(&b.2)
-                }
-            }
-            ord => ord,
-        }
-    });
-
-    if dir == SortDir::Desc {
-        // 내림차순: 유효 키만 뒤집고, 무효 키(숫자 비수치 = NUM_INVALID)는 끝에
-        // 유지. 문자 정렬엔 무효 키가 없어 전체 reverse와 동일해진다.
-        let invalid_from =
-            keyed.partition_point(|(k, _, _)| *k != NUM_INVALID || kind != SortKind::Number);
-        keyed[..invalid_from].reverse();
-    }
-
-    keyed.into_iter().map(|(_, _, idx)| idx).collect()
+    let specs = [SortSpec { col, kind, dir, ci }];
+    extract_and_multi_sort(source, index, enc, delim, &specs, data_start, progress)
 }
 
-/// 한 기준(SortSpec)에 대해 한 행의 컬럼 값 → 방향 반영 u64 키.
-/// 다중 정렬용: 방향을 키에 인코딩해 `[u64; N]` 배열의 단일 정수 비교로 오름/내림
-/// 혼합을 표현한다. 내림(Desc)은 유효 키를 비트 반전(`!key`)하되, 숫자 비수치
-/// (NUM_INVALID=u64::MAX)는 반전하지 않아 방향 무관하게 맨 뒤로 남긴다.
-///
-/// 다중 정렬은 tie-break 원본 재접근 없이 앞 8바이트 prefix로만 비교한다(설계상
-/// 단순화). truncated는 여기서 쓰지 않는다.
-pub(crate) fn col_key(field: Option<&[u8]>, spec: SortSpec) -> u64 {
-    let raw = match spec.kind {
-        SortKind::Text => match field {
-            Some(f) => text_key(f, spec.ci),
-            None => 0, // 컬럼 없음/빈값 = 사전순 맨 앞
-        },
-        SortKind::Number => match field {
-            Some(f) => number_key(f), // 비수치면 NUM_INVALID
-            None => NUM_INVALID,
-        },
-    };
-    match spec.dir {
-        SortDir::Asc => raw,
-        SortDir::Desc => {
-            // 숫자 비수치는 항상 맨 뒤 → 반전하지 않는다.
-            if spec.kind == SortKind::Number && raw == NUM_INVALID {
-                NUM_INVALID
-            } else {
-                !raw
-            }
-        }
-    }
-}
-
-/// 한 행에서 specs 순서대로 키 배열 `[u64; MAX_KEYS]`를 만든다(미사용 슬롯 0).
-fn multi_key_for_row(
-    bytes: &[u8],
-    offsets: &[u64],
-    total_bytes: u64,
-    enc: Encoding,
-    delim: u8,
-    specs: &[SortSpec],
-    logical: usize,
-) -> [u64; MAX_KEYS] {
-    let mut keys = [0u64; MAX_KEYS];
-    let Some((s, e)) = LineIndex::range_in(offsets, total_bytes, logical) else {
-        // 행 범위를 못 얻으면 각 기준의 "빈 값" 키로.
-        for (k, spec) in keys.iter_mut().zip(specs.iter()) {
-            *k = col_key(None, *spec);
-        }
-        return keys;
-    };
-    let raw = &bytes[s as usize..e as usize];
-
-    // UTF-16은 field_slice(단일바이트 전용)가 부정확하므로 디코딩 폴백.
-    match enc {
-        Encoding::Utf8 | Encoding::Cp949 => {
-            let line = trim_newline(raw);
-            for (slot, spec) in keys.iter_mut().zip(specs.iter()) {
-                let field = parse::field_slice(line, delim, spec.col);
-                *slot = col_key(field, *spec);
-            }
-        }
-        Encoding::Utf16Le | Encoding::Utf16Be => {
-            let text = parse::decode_line(raw, enc);
-            let fields = parse::split_fields(text.trim_end_matches(['\r', '\n']), delim);
-            for (slot, spec) in keys.iter_mut().zip(specs.iter()) {
-                let field = fields.get(spec.col).map(|f| f.as_bytes());
-                *slot = col_key(field, *spec);
-            }
-        }
-    }
-    keys
-}
-
-/// 다중 컬럼 정렬. specs를 앞에서부터(1차→N차) 우선순위로 적용해 permutation을
-/// 만든다. 단일 `extract_and_sort`의 다중 버전 — 같은 락 없는 snapshot + 순차
-/// 순회 인프라를 쓴다. specs가 비었으면 빈 permutation.
+/// 다중 컬럼 정렬. specs를 앞에서부터(1차→N차) 우선순위로 적용한다.
+/// specs가 비었으면 빈 permutation.
 pub fn extract_and_multi_sort(
     source: &Arc<Source>,
     index: &LineIndex,
@@ -504,53 +600,20 @@ pub fn extract_and_multi_sort(
     data_start: usize,
     progress: Option<&(dyn Fn(usize) -> bool + Sync)>,
 ) -> Vec<u32> {
-    let total = index.line_count();
-    if total <= data_start || specs.is_empty() {
-        return Vec::new();
-    }
-    let data_rows = total - data_start;
-
     let (offsets, total_bytes) = index.snapshot();
     let offsets: &[u64] = &offsets;
     let bytes = source.as_bytes();
-
-    // 키 배열 + 원본 행번호. par_chunks_mut로 각 워커가 자기 구간 순차 순회.
-    let mut keyed: Vec<([u64; MAX_KEYS], u32)> = vec![([0u64; MAX_KEYS], 0); data_rows];
-    const CHUNK: usize = 64 * 1024;
-    let cancelled = AtomicBool::new(false);
-    keyed.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, chunk)| {
-        if cancelled.load(Ordering::Relaxed) {
-            return;
-        }
-        let base = ci * CHUNK;
-        for (j, slot) in chunk.iter_mut().enumerate() {
-            let logical = data_start + base + j;
-            let keys = multi_key_for_row(bytes, offsets, total_bytes, enc, delim, specs, logical);
-            *slot = (keys, logical as u32);
-        }
-        if let Some(p) = progress {
-            if !p(chunk.len()) {
-                cancelled.store(true, Ordering::Relaxed);
-            }
-        }
-    });
-    if cancelled.load(Ordering::Relaxed) {
-        return Vec::new();
-    }
-
-    // 키 배열 사전식 비교(방향은 키에 이미 인코딩됨) → 동률이면 행번호로 안정화.
-    keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    keyed.into_iter().map(|(_, idx)| idx).collect()
+    sort_rows(
+        index.line_count().min(offsets.len()).saturating_sub(data_start),
+        |i| (data_start + i) as u32,
+        specs,
+        |row, col| file_cell(bytes, offsets, total_bytes, enc, delim, row, col),
+        progress,
+    )
 }
 
-/// `extract_and_multi_sort`의 부분집합 버전. 파일 전체(`data_start..total`)
-/// 대신 `rows`(논리 행번호 목록, 임의 순서)만 정렬 대상으로 삼는다 — 컬럼
-/// 필터가 걸린 뒤 "그 결과 안에서만 정렬"할 때 쓴다(엑셀에서 필터+정렬을
-/// 같이 쓰는 것과 같은 동작). 키 인코딩·정렬 로직은 `extract_and_multi_sort`와
-/// 완전히 같고, 순회 범위(`data_start..total` vs 임의의 `rows` 목록)만 다르다
-/// — 그래서 함수를 합치지 않고 따로 둔다(제어 흐름을 억지로 통일하면 오히려
-/// 어느 쪽 경로인지 읽기 어려워진다).
+/// `extract_and_multi_sort`의 부분집합 버전. `rows`(논리 행번호 목록)만
+/// 정렬한다 — 컬럼 필터가 걸린 뒤 "그 결과 안에서만 정렬"할 때 쓴다.
 pub fn extract_and_multi_sort_subset(
     source: &Arc<Source>,
     index: &LineIndex,
@@ -560,172 +623,34 @@ pub fn extract_and_multi_sort_subset(
     rows: &[u32],
     progress: Option<&(dyn Fn(usize) -> bool + Sync)>,
 ) -> Vec<u32> {
-    if rows.is_empty() || specs.is_empty() {
-        return Vec::new();
-    }
     let (offsets, total_bytes) = index.snapshot();
     let offsets: &[u64] = &offsets;
     let bytes = source.as_bytes();
-
-    let mut keyed: Vec<([u64; MAX_KEYS], u32)> = vec![([0u64; MAX_KEYS], 0); rows.len()];
-    const CHUNK: usize = 64 * 1024;
-    let cancelled = AtomicBool::new(false);
-    keyed.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, chunk)| {
-        if cancelled.load(Ordering::Relaxed) {
-            return;
-        }
-        let base = ci * CHUNK;
-        for (j, slot) in chunk.iter_mut().enumerate() {
-            let logical = rows[base + j] as usize;
-            let keys = multi_key_for_row(bytes, offsets, total_bytes, enc, delim, specs, logical);
-            *slot = (keys, rows[base + j]);
-        }
-        if let Some(p) = progress {
-            if !p(chunk.len()) {
-                cancelled.store(true, Ordering::Relaxed);
-            }
-        }
-    });
-    if cancelled.load(Ordering::Relaxed) {
-        return Vec::new();
-    }
-
-    keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    keyed.into_iter().map(|(_, idx)| idx).collect()
+    sort_rows(
+        rows.len(),
+        |i| rows[i],
+        specs,
+        |row, col| file_cell(bytes, offsets, total_bytes, enc, delim, row, col),
+        progress,
+    )
 }
 
-/// 한 행의 선택 컬럼에서 정렬 키를 추출한다(락 없는 hot path 버전).
-/// offsets 슬라이스와 전체 mmap 바이트를 직접 받아 RwLock을 잡지 않는다.
-/// 반환: (정렬 키, truncated). truncated=true면 필드가 PREFIX_LEN(8B)을 넘어
-/// 키에 앞 8바이트만 담겼다는 뜻(문자 tie-break 필요 판단용). 숫자 키는 항상 false.
-#[allow(clippy::too_many_arguments)]
-fn extract_key_fast(
-    bytes: &[u8],
-    offsets: &[u64],
-    total_bytes: u64,
-    enc: Encoding,
-    delim: u8,
-    col: usize,
-    kind: SortKind,
-    ci: bool,
-    logical: usize,
-) -> (Key, bool) {
-    let Some((s, e)) = LineIndex::range_in(offsets, total_bytes, logical) else {
-        return (empty_key(kind), false);
-    };
-    let raw = &bytes[s as usize..e as usize];
-
-    match enc {
-        Encoding::Utf8 | Encoding::Cp949 => {
-            let line = trim_newline(raw);
-            match parse::field_slice(line, delim, col) {
-                Some(field) => make_key(field, kind, ci),
-                None => (empty_key(kind), false),
-            }
-        }
-        Encoding::Utf16Le | Encoding::Utf16Be => {
-            let text = parse::decode_line(raw, enc);
-            let fields = parse::split_fields(text.trim_end_matches(['\r', '\n']), delim);
-            match fields.get(col) {
-                Some(f) => make_key(f.as_bytes(), kind, ci),
-                None => (empty_key(kind), false),
-            }
-        }
-    }
-}
-
-/// tie-break용(락 없는 버전): 한 행의 선택 컬럼 전체 바이트를 복사해 반환한다.
-/// 문자 키 앞 8바이트 동률일 때만 호출되므로 드물다.
-#[allow(clippy::too_many_arguments)]
-fn full_field_fast(
-    bytes: &[u8],
-    offsets: &[u64],
-    total_bytes: u64,
-    enc: Encoding,
-    delim: u8,
-    col: usize,
-    logical: usize,
-) -> Option<Vec<u8>> {
-    let (s, e) = LineIndex::range_in(offsets, total_bytes, logical)?;
-    let raw = &bytes[s as usize..e as usize];
-    match enc {
-        Encoding::Utf8 | Encoding::Cp949 => {
-            let line = trim_newline(raw);
-            parse::field_slice(line, delim, col).map(|f| f.to_vec())
-        }
-        Encoding::Utf16Le | Encoding::Utf16Be => {
-            let text = parse::decode_line(raw, enc);
-            let fields = parse::split_fields(text.trim_end_matches(['\r', '\n']), delim);
-            fields.get(col).map(|f| f.as_bytes().to_vec())
-        }
-    }
-}
-
-/// 컬럼이 없거나 빈 경우의 키. 숫자면 무효(맨 뒤), 문자면 빈 문자열 키(사전 맨 앞).
-fn empty_key(kind: SortKind) -> Key {
-    match kind {
-        SortKind::Number => NUM_INVALID,
-        SortKind::Text => 0, // 빈 필드는 사전순 맨 앞(모두 0 패딩)
-    }
-}
-
-/// 반환: (키, truncated). 문자 키는 필드가 PREFIX_LEN(8바이트) 초과면 truncated=true.
-/// 숫자 키는 값 전체를 담으므로 항상 false. `ci`는 문자 정렬 대소문자 무시.
-fn make_key(field: &[u8], kind: SortKind, ci: bool) -> (Key, bool) {
-    match kind {
-        SortKind::Text => (text_key(field, ci), field.len() > PREFIX_LEN),
-        SortKind::Number => (number_key(field), false),
-    }
-}
-
-/// 인메모리 줄 배열을 다중 기준으로 정렬해 데이터 행(data_start..)의 permutation을
-/// 반환한다. permutation[i] = 정렬 순서 i번째로 올 원본 논리 행번호.
-/// mmap 경로(extract_and_multi_sort)와 동일한 키 인코딩을 쓴다.
+/// 편집 버퍼를 정렬해 데이터 행(data_start..)의 permutation을 반환한다.
+/// 순서는 파일 경로(`extract_and_multi_sort`)와 같다.
 pub fn sort_lines(lines: &[String], specs: &[SortSpec], delim: u8, data_start: usize) -> Vec<u32> {
-    if lines.len() <= data_start || specs.is_empty() {
-        return Vec::new();
-    }
-    let data_rows = lines.len() - data_start;
-    let mut keyed: Vec<([u64; MAX_KEYS], u32)> = (0..data_rows)
-        .into_par_iter()
-        .map(|i| {
-            let logical = data_start + i;
-            let line = lines[logical].as_bytes();
-            let mut keys = [0u64; MAX_KEYS];
-            for (slot, spec) in keys.iter_mut().zip(specs.iter()) {
-                let field = parse::field_slice(line, delim, spec.col);
-                *slot = col_key(field, *spec);
-            }
-            (keys, logical as u32)
-        })
-        .collect();
-    keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    keyed.into_iter().map(|(_, idx)| idx).collect()
+    sort_rows(
+        lines.len().saturating_sub(data_start),
+        |i| (data_start + i) as u32,
+        specs,
+        |row, col| line_cell(lines, delim, row, col),
+        None,
+    )
 }
 
-/// `sort_lines`의 부분집합 버전. 전체(`data_start..`) 대신 `rows`(논리
-/// 행번호 목록, 임의 순서)만 정렬 대상으로 삼는다 — 편집 모드에서 필터가
-/// 걸린 뒤 그 결과만(파일은 그대로 두고 **화면 표시 순서만**) 정렬할 때 쓴다.
-/// `extract_and_multi_sort_subset`(mmap 경로)의 인메모리 버전.
+/// `sort_lines`의 부분집합 버전. `rows`(논리 행번호 목록)만 정렬한다 — 편집
+/// 모드에서 필터가 걸린 동안 **화면 표시 순서만** 바꿀 때 쓴다.
 pub fn sort_lines_subset(lines: &[String], specs: &[SortSpec], delim: u8, rows: &[u32]) -> Vec<u32> {
-    if rows.is_empty() || specs.is_empty() {
-        return Vec::new();
-    }
-    let mut keyed: Vec<([u64; MAX_KEYS], u32)> = rows
-        .par_iter()
-        .map(|&logical| {
-            let line = lines[logical as usize].as_bytes();
-            let mut keys = [0u64; MAX_KEYS];
-            for (slot, spec) in keys.iter_mut().zip(specs.iter()) {
-                let field = parse::field_slice(line, delim, spec.col);
-                *slot = col_key(field, *spec);
-            }
-            (keys, logical)
-        })
-        .collect();
-    keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    keyed.into_iter().map(|(_, idx)| idx).collect()
+    sort_rows(rows.len(), |i| rows[i], specs, |row, col| line_cell(lines, delim, row, col), None)
 }
 
 /// 뒤쪽 CR/LF만 제거한 슬라이스.
@@ -1247,6 +1172,137 @@ mod tests {
         let specs = [spec_ci(0, SortKind::Text, SortDir::Asc, true)];
         let perm = extract_and_multi_sort(&src, &idx, Encoding::Utf8, b',', &specs, 0, None);
         assert_eq!(perm, vec![1, 0]);
+    }
+
+    // ---- 값 전체 비교 ----
+
+    /// 실제로 보고된 증상: 쉼표가 들어 따옴표로 감싼 주소는 `"경상` 뒤 1바이트에서
+    /// 키가 끝나 경상남도와 경상북도가 섞였고, 따옴표 없는 주소와도 따로 묶였다.
+    #[test]
+    fn long_and_quoted_text_sorts_by_the_whole_value_on_every_path() {
+        let rows = [
+            "\"경상남도 창원시, 2\"",
+            "\"경상북도 포항시, 1\"",
+            "경상남도 창원시",
+            "\"경상남도 김해시, 9\"",
+            "경상북도 경주시",
+            "",
+            "\"경상남도 \"\"가\"\" 동, 1\"",
+        ];
+        let asc = [5u32, 6, 3, 2, 0, 4, 1];
+        let text = rows.join("\n") + "\n";
+        let lines: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
+        let all: Vec<u32> = (0..rows.len() as u32).collect();
+        for (dir, want) in [
+            (SortDir::Asc, asc.to_vec()),
+            (SortDir::Desc, asc.iter().rev().copied().collect()),
+        ] {
+            let specs = [spec_ci(0, SortKind::Text, dir, true)];
+            assert_eq!(sort_lines(&lines, &specs, b',', 0), want, "편집 {dir:?}");
+            assert_eq!(sort_lines_subset(&lines, &specs, b',', &all), want, "편집+필터 {dir:?}");
+            for enc in [Encoding::Utf8, Encoding::Cp949, Encoding::Utf16Le, Encoding::Utf16Be] {
+                let src = Arc::new(Source::from_bytes(crate::save::encode_bytes(&text, enc)));
+                let idx = LineIndex::new(src.len());
+                crate::indexer::spawn_indexer(src.clone(), idx.clone(), enc, egui::Context::default())
+                    .join()
+                    .unwrap();
+                let single =
+                    extract_and_sort(&src, &idx, enc, b',', 0, 0, SortKind::Text, dir, true, None);
+                assert_eq!(single, want, "단일 {enc:?} {dir:?}");
+                let multi = extract_and_multi_sort(&src, &idx, enc, b',', &specs, 0, None);
+                assert_eq!(multi, want, "다중 {enc:?} {dir:?}");
+                let subset =
+                    extract_and_multi_sort_subset(&src, &idx, enc, b',', &specs, &all, None);
+                assert_eq!(subset, want, "필터 {enc:?} {dir:?}");
+            }
+        }
+    }
+
+    /// 첫 기준의 값이 8바이트 뒤에서 갈리면 둘째 기준을 보면 안 되고, 완전히
+    /// 같을 때만 봐야 한다.
+    #[test]
+    fn second_spec_applies_only_when_the_whole_first_value_ties() {
+        let lines: Vec<String> =
+            ["부산광역시 나,1", "부산광역시 가,2", "부산광역시 나,0"].map(String::from).to_vec();
+        let specs = [
+            spec(0, SortKind::Text, SortDir::Asc),
+            spec(1, SortKind::Number, SortDir::Asc),
+        ];
+        assert_eq!(sort_lines(&lines, &specs, b',', 0), [1, 2, 0]);
+    }
+
+    /// 따옴표로 감싼 숫자도 숫자다.
+    #[test]
+    fn quoted_numbers_sort_as_numbers() {
+        let lines: Vec<String> = ["\"10\"", "9", "\"x\"", "\"2\""].map(String::from).to_vec();
+        let specs = [spec(0, SortKind::Number, SortDir::Asc)];
+        assert_eq!(sort_lines(&lines, &specs, b',', 0), [3, 1, 0, 2]);
+    }
+
+    /// 묶음 크기(작은/큰), 길이(8의 배수 안팎), 방향, 대소문자를 섞어 단순한
+    /// 안정 정렬과 비교한다.
+    #[test]
+    fn sort_matches_a_naive_stable_sort() {
+        let mut x = 12345u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let words = ["", "a", "A", "12345678", "부산광역시 ", "\"", "서울, ", "12345678abcdefgh", "b"];
+        let quote = |s: &str| {
+            if s.contains(['"', ',']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_owned() }
+        };
+        let mut values = Vec::new();
+        let mut lines = Vec::new();
+        for _ in 0..30_000 {
+            let mut s = String::new();
+            for _ in 0..rnd(5) {
+                s.push_str(words[rnd(words.len() as u64) as usize]);
+            }
+            let n = rnd(4).to_string();
+            lines.push(format!("{},{n},{}", quote(&s), quote(&s)));
+            values.push([s.clone(), n, s]);
+        }
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            for ci in [false, true] {
+                for specs in [
+                    vec![spec_ci(0, SortKind::Text, dir, ci)],
+                    vec![spec_ci(1, SortKind::Number, SortDir::Asc, false), spec_ci(0, SortKind::Text, dir, ci)],
+                    vec![
+                        spec_ci(0, SortKind::Text, SortDir::Asc, ci),
+                        spec_ci(1, SortKind::Number, dir, false),
+                        spec_ci(2, SortKind::Text, dir, false),
+                    ],
+                ] {
+                    let mut want: Vec<u32> = (0..lines.len() as u32).collect();
+                    want.sort_by(|&a, &b| {
+                        specs.iter().fold(std::cmp::Ordering::Equal, |ord, s| {
+                            ord.then_with(|| {
+                                let (a, b) = (&values[a as usize][s.col], &values[b as usize][s.col]);
+                                let ord = if s.ci {
+                                    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+                                } else {
+                                    a.cmp(b)
+                                };
+                                if s.dir == SortDir::Desc { ord.reverse() } else { ord }
+                            })
+                        })
+                    });
+                    assert!(sort_lines(&lines, &specs, b',', 0) == want, "{specs:?}");
+                }
+            }
+        }
+    }
+
+    /// 긴 공통 접두사가 있는 큰 묶음에서도 스택이 넘치지 않는다.
+    #[test]
+    fn long_common_prefix_does_not_overflow_the_stack() {
+        let p = "가".repeat(20_000);
+        let lines: Vec<String> = (0..SMALL_RUN + 10).map(|i| format!("{p}{}", i % 3)).collect();
+        let order = sort_lines(&lines, &[spec(0, SortKind::Text, SortDir::Asc)], b',', 0);
+        assert!(order.windows(2).all(|w| (w[0] % 3, w[0]) < (w[1] % 3, w[1])));
     }
 
     // ---- 인메모리 정렬(sort_lines) ----

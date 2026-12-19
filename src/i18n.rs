@@ -102,6 +102,14 @@ ui! {
     menu_bad_rows        { ko: "오류 행…",          en: "Bad Rows…" }
     menu_row_col_numbers { ko: "행·열 번호…",       en: "Row & Column Numbers…" }
 
+    // ---- 선택한 컬럼 (머리글 우클릭, 도구 메뉴) ----
+    col_copy             { ko: "컬럼 복사   Ctrl+C", en: "Copy Column   Ctrl+C" }
+    col_copy_header      { ko: "머리글 포함 복사",  en: "Copy with Header" }
+    col_extract          { ko: "선택한 컬럼을 새 탭으로", en: "Selected Columns to New Tab" }
+    col_unique           { ko: "고유값을 새 탭으로", en: "Unique Values to New Tab" }
+    col_unique_count     { ko: "고유값 + 개수를 새 탭으로", en: "Unique Values + Count to New Tab" }
+    col_count_name       { ko: "개수",              en: "count" }
+
     // ---- 찾기·바꾸기 ----
     find_label           { ko: "찾기:",             en: "Find:" }
     find_replace_label   { ko: "바꾸기:",           en: "Replace:" }
